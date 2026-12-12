@@ -527,3 +527,134 @@ fn an_envelope_controller_drives_its_link_by_its_automated_amount() {
     assert!(stored > 1.0 && none < 1e-6, "{stored} {none}");
     assert!(half > 0.1 && half < stored * 0.5, "{half} against {stored}");
 }
+
+#[test]
+fn an_envelope_controller_drives_its_link_while_automation_has_it_on() {
+    let bank = Arc::new(SampleBank::new());
+    // The beats' song, with the controller stored on or off and an automation clip that switches it.
+    let song = |stored: bool, automated: f32| {
+        let mut p = enveloped(&[]);
+        p.mixer[3].effects[0].enabled = stored;
+        let clip = |track: usize, source: ClipSource| Clip { track, start: 0, len: 384, offset: 0, source, muted: false, group: 0, audio: Default::default() };
+        p.clips.push(clip(0, ClipSource::Pattern { index: 0 }));
+        let target = Target::EffectEnabled { insert: 3, slot: 0 };
+        p.automation.push(loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, automated)], ..Default::default() });
+        p.clips.push(clip(1, ClipSource::Automation { index: 0 }));
+        render_offline(Arc::new(p), bank.clone(), RATE, PlayMode::Song, 0.0)
+    };
+    let energy = |out: &AudioBuffer, from: f64, to: f64| out.channels[0][(from * 44100.0) as usize..(to * 44100.0) as usize].iter().map(|s| s * s).sum::<f32>();
+    // Switched off, it leaves the pad's fader where it is stored: the pad plays on evenly.
+    let off = song(true, 0.0);
+    let (hit, gone) = (energy(&off, 0.52, 0.56), energy(&off, 0.8, 0.84));
+    assert!(hit > 0.01 && hit < gone * 2.0 && gone < hit * 2.0, "off: {hit} on the beat, {gone} after");
+    // Stored off and switched on, it opens the fader on every beat.
+    let on = song(false, 1.0);
+    let (hit, gone) = (energy(&on, 0.52, 0.56), energy(&on, 0.8, 0.84));
+    assert!(hit > 0.01 && hit > gone * 20.0, "on: {hit} on the beat, {gone} after");
+}
+
+#[test]
+fn an_envelope_controller_hears_its_channel_through_a_rack_edit_during_a_note() {
+    let bank = Arc::new(SampleBank::new());
+    // Channel 2 plays a note of half a bar (a second) from the start, and the controller listens to it.
+    let mut p = Project { tempo: 120.0, ..keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0)]) };
+    let id = p.channels[1].id;
+    p.channels[1].volume = 0.0;
+    p.patterns[0].notes.insert(id, vec![Note { len: 8 * STEP, ..Note::default() }]);
+    let secs = |n: usize| (n * BLOCK) as f64 / f64::from(RATE);
+    let was: Vec<u32> = p.channels.iter().map(|ch| ch.id).collect();
+    // A quarter of a second in, the rack is edited: channel 2 moves to the end (the number
+    // follows it, and another channel takes its row), or is deleted.
+    let mut moved = p.clone();
+    let channel = moved.channels.remove(1);
+    moved.channels.push(channel);
+    moved.follow_channels(&was);
+    assert_eq!(moved.mixer[3].effects[0].plugin.get(ev::CHANNEL), moved.channels.len() as f32);
+    let mut deleted = p.clone();
+    deleted.channels.remove(1);
+    deleted.patterns[0].notes.remove(&id);
+    deleted.follow_channels(&was);
+    for (edit, edited, held, at) in [("moved", moved, true, 0.9), ("deleted", deleted, false, 0.35)] {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), RATE as f32);
+        r.play();
+        let mut n = 0;
+        while secs(n) < 0.25 {
+            blocks(&mut r, 1);
+            n += 1;
+        }
+        assert!(envelope_level(&r) > 0.9, "{edit}: held before the edit");
+        r.set_project(Arc::new(edited));
+        while secs(n) < at {
+            blocks(&mut r, 1);
+            n += 1;
+        }
+        assert_eq!(envelope_level(&r) > 0.9, held, "{edit}: at {at} s, {}", envelope_level(&r));
+        if held {
+            // And it lets go where the note ends, a second in.
+            while secs(n) < 1.1 {
+                blocks(&mut r, 1);
+                n += 1;
+            }
+            assert!(envelope_level(&r) < 0.05, "{edit}: let go, {}", envelope_level(&r));
+        }
+    }
+}
+
+#[test]
+fn an_envelope_controller_lets_go_of_a_slow_arpeggio_step_with_its_key() {
+    // An arpeggio of eight steps (a second) a note: the step that sounds as the key comes up is
+    // let go there, not where it would have ended.
+    let mut p = keyed(&[]);
+    p.channels[0].settings.set("arp", 1.0);
+    p.channels[0].settings.set("arp_rate", 10.0);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+    r.note_on(0, 60, 1.0);
+    blocks(&mut r, 8);
+    assert!(envelope_level(&r) > 0.9, "held: {}", envelope_level(&r));
+    r.note_off(0, 60);
+    blocks(&mut r, 2);
+    assert!(envelope_level(&r) < 0.05, "let go within two blocks: {}", envelope_level(&r));
+}
+
+#[test]
+fn an_envelope_controller_lets_go_where_a_launched_clip_is_cut() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    // A gate clip of a long note, launched and let go a quarter of a second later.
+    let mut p = Project { tempo: 120.0, ..keyed(&[]) };
+    let id = p.channels[0].id;
+    p.channels[0].volume = 0.0;
+    p.patterns[0].notes.insert(id, vec![Note { len: 3 * PPQ, ..Note::default() }]);
+    p.clips =
+        vec![Clip { track: 0, start: 0, len: 4 * PPQ, offset: 0, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(0), LaunchMode::Gate, Quantize::None).is_some());
+    r.play();
+    blocks(&mut r, 20);
+    assert!(envelope_level(&r) > 0.9, "held: {}", envelope_level(&r));
+    assert!(r.gates.iter().all(|g| g.lane == 1), "its notes are the lane's");
+    r.release(0, 0);
+    blocks(&mut r, 3);
+    assert!(envelope_level(&r) < 0.05, "let go with the clip: {}", envelope_level(&r));
+    assert!(r.gates.is_empty() || r.gates.iter().all(|g| g.lane == 0 && g.off <= 0.0));
+}
+
+#[test]
+fn an_attack_ends_at_the_top_wherever_a_block_ends() {
+    // No attack: a note from half way up is at the top at once, and the decay starts from there,
+    // whether the block ends between the two frames or not.
+    let p = plugin_with(PluginKind::EnvelopeController, &[(ev::ATTACK, 0.0), (ev::DECAY, 10.0), (ev::SUSTAIN, 0.5), (ev::RELEASE, 10.0)]);
+    let half = || {
+        let mut env = crate::more::Envelope::default();
+        env.follow(&p, 1000.0, 200, |i| i == 0, |_| true);
+        env
+    };
+    let (mut whole, mut split) = (half(), half());
+    assert!((whole.level() - 0.5).abs() < 0.01);
+    whole.follow(&p, 1000.0, 2, |i| i == 0, |_| true);
+    split.follow(&p, 1000.0, 1, |i| i == 0, |_| true);
+    assert_eq!(split.level(), 1.0);
+    split.follow(&p, 1000.0, 1, |_| false, |_| true);
+    assert!((whole.level() - split.level()).abs() < 1e-6 && whole.level() < 1.0, "{} {}", whole.level(), split.level());
+}

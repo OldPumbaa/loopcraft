@@ -40,8 +40,9 @@ const FADE: usize = 64;
 /// it each of those, however short, would cost a block whenever it fell on the callback's start.
 const SPINS: usize = 2000;
 
-/// (pattern, local range start and end, local→song shift): a stretch of a pattern a block plays.
-pub(crate) type Span = (usize, f64, f64, f64);
+/// (pattern, local range start and end, local→song shift, performance lane from 1, or 0 for the
+/// song's): a stretch of a pattern a block plays.
+pub(crate) type Span = (usize, f64, f64, f64, usize);
 /// (channel, block frame, key to reach, frames it takes): a slide note a block starts.
 pub(crate) type Slide = (usize, usize, f32, f64);
 
@@ -85,11 +86,12 @@ fn bounds(project: &Project) -> (usize, usize) {
     (round(spans), round(spans.saturating_mul(slides)))
 }
 
-/// The controllers (Peak and Envelope) of `project` that drive something: each with its mixer
-/// track, its slot, the indexes of its base and amount, and what it drives.
+/// The controllers (Peak and Envelope) of `project` that are linked to something, on or off (an
+/// automation clip may switch them): each with its mixer track, its slot, the indexes of its base
+/// and amount, and what it drives.
 fn controllers(project: &Project) -> impl Iterator<Item = (usize, usize, &EffectSlot, (usize, usize), &Target)> {
     let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| insert.effects.iter().enumerate().map(move |(n, slot)| (i, n, slot)));
-    slots.filter(|(_, _, slot)| slot.enabled).filter_map(|(i, n, slot)| Some((i, n, slot, slot.plugin.kind.controller()?, slot.link.as_ref()?)))
+    slots.filter_map(|(i, n, slot)| Some((i, n, slot, slot.plugin.kind.controller()?, slot.link.as_ref()?)))
 }
 
 /// The channels, mixer and tempo of a project with the automation under the playhead and what
@@ -188,6 +190,14 @@ impl Live {
         for (target, value) in pos.into_iter().flat_map(|pos| automation_at(stored, pos)) {
             self.project.apply_automation(target, value);
             self.moved = true;
+        }
+        // A controller drives its target while it is on as this block plays it: as stored, or as
+        // its automation switches it (before any controller writes, so their order is no matter).
+        let live = &self.project;
+        for ((insert, slot, ..), value) in controllers(stored).zip(self.driven.iter_mut()) {
+            if !live.mixer.get(insert).and_then(|m| m.effects.get(slot)).is_some_and(|live| live.enabled) {
+                *value = None;
+            }
         }
         for ((.., target), value) in controllers(stored).zip(&self.driven) {
             let Some(value) = value else { continue };

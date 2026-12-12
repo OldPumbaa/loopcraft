@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use egui::{Align2, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use loopcraft_dsp::{AudioBuffer, gain_to_db};
-use loopcraft_project::{ChannelSettings, Hosted, ParamDesc, Plugin, PluginKind, Project, analyser, loudness, parametric_eq as peq, sampler, soundfont, tuner};
+use loopcraft_project::{
+    ChannelSettings, Hosted, ParamDesc, Plugin, PluginKind, Project, analyser, envelope_controller, loudness, parametric_eq as peq, sampler, soundfont, tuner,
+};
 use serde_json::{Value, json};
 
 use crate::theme::{self as t, font, line};
@@ -406,7 +408,13 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     for (i, (column, row)) in shown.iter().copied().zip(cells.iter().copied()) {
         let Some(listed) = params.get(i) else { continue };
         let (id, d) = if kit { pads::knob(&tag, i, listed) } else { (format!("{tag}.{}", listed.id), *listed) };
-        if let Some(v) = control(app, ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i))) {
+        // An Envelope Controller's channel is picked from the rack by name, not turned to.
+        let picked = if plugin.kind == PluginKind::EnvelopeController && i == envelope_controller::CHANNEL {
+            channel_picker(app, ui, cell_at(column, row), &id, &d, project, plugin.get(i))
+        } else {
+            control(app, ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i)))
+        };
+        if let Some(v) = picked {
             set_param(app, target, &id, listed.id, v);
         }
     }
@@ -454,6 +462,43 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 /// and value. Returns the new value while it is being changed. `whole` values show and step as
 /// whole numbers; `driven` is what an automation clip of the parameter would drive, if it can
 /// have one.
+/// The channel an Envelope Controller listens to, in a cell of its grid: a selector that shows
+/// the channel's number in the rack and its name, and opens a menu of them all with None (0) at
+/// the top. Returns the number picked.
+fn channel_picker(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamDesc, project: &Project, value: f32) -> Option<f32> {
+    let p = ui.painter().clone();
+    let number = if value.is_finite() { value.round().max(0.0) as usize } else { 0 };
+    let named = number.checked_sub(1).and_then(|row| project.channels.get(row)).map(|ch| format!("{number} {}", ch.name));
+    let text = named.unwrap_or_else(|| "None".to_string());
+    let selector = Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(CELL.x - 8.0, 22.0));
+    let resp = widgets::hit(
+        app,
+        ui,
+        id,
+        selector,
+        Sense::click(),
+        "Channel: click to choose the channel whose notes start the envelope (with Trigger set to Channel)",
+    );
+    widgets::access(app, ui, resp.id, |node| {
+        node.set_label(d.name);
+        node.set_value(text.as_str());
+    });
+    widgets::lcd(&p, selector, &text, 10.0, t::ACCENT(), Align2::LEFT_CENTER);
+    let (menu, mut picked) = (format!("{id}.menu"), None);
+    egui::Popup::menu(&resp).show(|ui| {
+        if widgets::menu_item(app, ui, &menu, "none", "None", true) {
+            picked = Some(0.0);
+        }
+        for (row, ch) in project.channels.iter().enumerate().take(d.max as usize) {
+            if widgets::menu_item(app, ui, &menu, &format!("ch{}", row + 1), &format!("{} {}", row + 1, ch.name), true) {
+                picked = Some((row + 1) as f32);
+            }
+        }
+    });
+    p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, d.name, font(10.0), t::TEXT());
+    picked
+}
+
 /// An installed plugin's window: what it is, whether it plays, and the button that shows its own
 /// editor, where its knobs are.
 fn installed(app: &mut LoopcraftApp, ui: &mut Ui, target: Place, hosted: &Hosted) {
@@ -896,6 +941,28 @@ impl LoopcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_envelope_controllers_channel_is_picked_from_the_rack_by_name() {
+        use crate::rig::Rig;
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "envelope-controller"})).unwrap();
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
+        rig.frames(3);
+        let (picker, menu) = ("plugin.Effect(1, 0).channel", "plugin.Effect(1, 0).channel.menu");
+        let set = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].plugin.get(envelope_controller::CHANNEL);
+        let channels = rig.app().session.project.channels.len();
+        assert!(channels >= 3 && set(&rig) == 1.0);
+        // Every channel of the rack by its number and name, and None.
+        rig.click(picker);
+        assert!(rig.has(&format!("{menu}.none")) && (1..=channels).all(|n| rig.has(&format!("{menu}.ch{n}"))));
+        rig.click(&format!("{menu}.ch3"));
+        assert_eq!(set(&rig), 3.0);
+        rig.click(picker);
+        rig.click(&format!("{menu}.none"));
+        assert_eq!(set(&rig), 0.0);
+    }
 
     #[test]
     fn a_window_follows_its_plugin_through_the_project_or_closes_with_it() {

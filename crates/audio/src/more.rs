@@ -186,7 +186,8 @@ impl Envelope {
             if !held(i) {
                 self.level -= self.level * release;
             } else if self.rising {
-                self.level += rise;
+                // The top is where the attack ends, on the frame it gets there.
+                self.level = (self.level + rise).min(1.0);
                 self.rising = self.level < 1.0;
             } else {
                 self.level += (sustain - self.level) * decay;
