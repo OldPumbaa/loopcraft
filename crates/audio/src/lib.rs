@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use loopcraft_dsp::{AudioBuffer, Onset, SoundFont, db_to_gain, note_hz, pan_gains};
-use loopcraft_project::{Bars, Channel, Clip, ClipSource, MarkerKind, PPQ, PluginKind, Project, STEP, Section, Target, Tick};
+use loopcraft_project::{
+    Bars, Channel, Clip, ClipSource, Insert, MarkerKind, PPQ, PluginKind, Project, STEP, Section, Target, Tick, envelope_controller as ev,
+};
 
 use channel::{Event, MAX_EVENTS, Played};
 
@@ -219,6 +221,18 @@ pub struct Renderer {
     bends: Vec<[f32; 2]>,
     /// Touches played live, for the hosted instruments of their channels at the next block.
     touches: Vec<(usize, Note)>,
+    /// The notes started and not yet over, for the Envelope Controllers ([`Renderer::envelopes`]).
+    gates: Vec<Gate>,
+}
+
+/// A note as an Envelope Controller hears it: its channel and key, and the frames it starts and
+/// ends at from the start of the next block (its end is infinite while a player holds it).
+#[derive(Clone, Copy)]
+struct Gate {
+    channel: usize,
+    key: u8,
+    on: f64,
+    off: f64,
 }
 
 /// Most touches kept for the next block; more are dropped.
@@ -318,6 +332,7 @@ impl Renderer {
             hosted_out: [Vec::new(), Vec::new()],
             bends: Vec::new(),
             touches: Vec::with_capacity(MAX_TOUCHES),
+            gates: Vec::with_capacity(MAX_VOICES),
         };
         // As for any project it is given later: its effect chains and scratch are made here.
         let staged = renderer.basis().stage(project);
@@ -515,6 +530,7 @@ impl Renderer {
             p.gate = (-p.on).max(0.0);
             p.started
         });
+        self.gates.clear();
     }
 
     /// Auditions `audio` from its start, straight to the output; `None` stops it. Returns the
@@ -544,6 +560,13 @@ impl Renderer {
         for p in self.pending.iter_mut().filter(|p| p.channel == channel && p.key == key && p.gate.is_infinite()) {
             p.gate = (-p.on).max(0.0);
         }
+        let held = |g: &Gate| g.channel == channel && g.key == key && g.off.is_infinite();
+        self.gates.retain_mut(|g| {
+            if held(g) {
+                g.off = 0.0;
+            }
+            g.on < g.off
+        });
         let played = Some((channel, key));
         // What its arpeggio and echoes had still to play goes with it.
         self.retain_voices(|v| v.played != played || v.delay == 0);
@@ -782,6 +805,9 @@ impl Renderer {
     /// longer than their spacing) only the last one's is heard.
     fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(usize, u8)>, seed: u32) {
         let Some(ch) = channels.get(e.channel) else { return };
+        if self.gates.len() < MAX_VOICES {
+            self.gates.push(Gate { channel: e.channel, key: e.key, on: at as f64, off: at as f64 + gate.max(0.0) });
+        }
         // A hosted instrument plays its notes itself: they wait for its block.
         if ch.plugin.kind == PluginKind::HostedInstrument {
             if self.pending.len() < MAX_VOICES {
@@ -1094,6 +1120,47 @@ impl Renderer {
         self.load.allocations = self.load.allocations.saturating_add(allocations);
     }
 
+    /// Runs each Envelope Controller of `mixer` over the block of `frames` as the notes started so
+    /// far lay it out: a note of its channel (or any, set to the pattern) starts it, and it holds
+    /// while one is held. Its level drives its link from the next block on ([`realtime::Live::automate`]).
+    fn envelopes(&mut self, mixer: &[Insert], frames: usize) {
+        self.gates.sort_unstable_by(|a, b| a.on.total_cmp(&b.on));
+        let (gates, fx, sr) = (&self.gates, &mut self.fx, self.sample_rate);
+        for (insert, effects) in mixer.iter().map(|insert| &insert.effects).enumerate() {
+            let controllers = effects.iter().enumerate().filter(|(_, slot)| slot.enabled && slot.plugin.kind == PluginKind::EnvelopeController);
+            for (n, slot) in controllers {
+                let Some(envelope) = fx.get_mut(insert).and_then(|chain| chain.envelope(n)) else { continue };
+                let p = &slot.plugin;
+                let channel = (p.get(ev::TRIGGER) >= 0.5).then(|| (p.get(ev::CHANNEL).round().max(1.0) as usize) - 1);
+                let ours = |c: usize| channel.is_none_or(|ch| ch == c);
+                // The notes that started before the block started it then.
+                let mut next = gates.partition_point(|g| g.on < 0.0);
+                let starts = |i: usize| {
+                    let mut hit = false;
+                    while let Some(g) = gates.get(next).filter(|g| g.on < (i + 1) as f64) {
+                        hit |= ours(g.channel);
+                        next += 1;
+                    }
+                    hit
+                };
+                // What is held changes only where a note starts or ends: it is looked for there.
+                let (mut on, mut until) = (false, 0);
+                let held = |i: usize| {
+                    if i >= until {
+                        (on, until) = held_at(gates, ours, i);
+                    }
+                    on
+                };
+                envelope.follow(p, sr, frames, starts, held);
+            }
+        }
+        let block = frames as f64;
+        self.gates.retain_mut(|g| {
+            (g.on, g.off) = (g.on - block, g.off - block);
+            g.off > 0.0
+        });
+    }
+
     /// Plays the block of each hosted instrument into its mixer track: the notes that start and end
     /// in it, at their frames, then what it rings on with. One whose copy is busy (its editor holds
     /// it) or not loaded sits the block out; the notes it missed reach it at the start of the next.
@@ -1196,6 +1263,7 @@ impl Renderer {
         if self.playing {
             self.advance(channels, frames, self.ticks_per_sample(tempo));
         }
+        self.envelopes(mixer, frames);
         // The master pitch is worked out once a block; a change of it is a line across the block.
         let (from, to) = (self.pitch, live.master_ratio());
         let glide = (to - from) / frames.max(1) as f32;
@@ -1363,6 +1431,19 @@ impl Renderer {
 /// memory is 32 bits): what bounds its memory and its time, whatever the length of the song comes
 /// to. Callers refuse a longer range first.
 pub const MAX_RENDER_FRAMES: usize = if cfg!(target_pointer_width = "64") { 1 << 28 } else { 1 << 25 };
+
+/// Whether one of `gates` of a channel `ours` takes is held at block frame `at`, and the next
+/// frame where that may change.
+fn held_at(gates: &[Gate], ours: impl Fn(usize) -> bool, at: usize) -> (bool, usize) {
+    let now = at as f64;
+    let (mut held, mut next) = (false, f64::INFINITY);
+    for g in gates.iter().filter(|g| ours(g.channel)) {
+        held |= g.on <= now && now < g.off;
+        next = [g.on, g.off].into_iter().filter(|edge| *edge > now).fold(next, f64::min);
+    }
+    // (Infinite, it is past every block.)
+    (held, next.ceil() as usize)
+}
 
 /// The bit of marker place `i` in [`Renderer::jumped`]; none past the 128th.
 fn bit(i: usize) -> u128 {

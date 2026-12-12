@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, Mutex, TryLockError};
 
-use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target, peak_controller as pk};
+use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, Project, Target};
 
 use crate::fx::{FxChain, kinds};
 use crate::pdc::{Pdc, Plan};
@@ -85,13 +85,11 @@ fn bounds(project: &Project) -> (usize, usize) {
     (round(spans), round(spans.saturating_mul(slides)))
 }
 
-/// The Peak Controllers of `project` that drive something: each with its mixer track, its slot
-/// and what it drives.
-fn controllers(project: &Project) -> impl Iterator<Item = (usize, usize, &EffectSlot, &Target)> {
+/// The controllers (Peak and Envelope) of `project` that drive something: each with its mixer
+/// track, its slot, the indexes of its base and amount, and what it drives.
+fn controllers(project: &Project) -> impl Iterator<Item = (usize, usize, &EffectSlot, (usize, usize), &Target)> {
     let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| insert.effects.iter().enumerate().map(move |(n, slot)| (i, n, slot)));
-    slots
-        .filter(|(_, _, slot)| slot.enabled && slot.plugin.kind == PluginKind::PeakController)
-        .filter_map(|(i, n, slot)| Some((i, n, slot, slot.link.as_ref()?)))
+    slots.filter(|(_, _, slot)| slot.enabled).filter_map(|(i, n, slot)| Some((i, n, slot, slot.plugin.kind.controller()?, slot.link.as_ref()?)))
 }
 
 /// The channels, mixer and tempo of a project with the automation under the playhead and what
@@ -163,8 +161,9 @@ impl Live {
 
     /// Writes into the copy what drives `stored` (the project this is the copy of) as a block
     /// starts: its automation at song position `pos` (`None` while no song plays), then what each
-    /// Peak Controller makes of the level its chain in `fx` followed up to the end of the block
-    /// before. So a controller moves its target one block after the sound that moved it: the
+    /// controller makes of the level its chain in `fx` followed (a Peak Controller its sound, an
+    /// Envelope Controller its notes) up to the end of the block before. So a controller moves its
+    /// target one block after the sound or note that moved it: the
     /// block is what it takes for a level to get from one mixer track to another, whatever the
     /// order they render in. Whether anything was written: without, the block reads `stored` itself.
     pub fn automate(&mut self, stored: &Project, pos: Option<f64>, fx: &[FxChain]) -> bool {
@@ -175,9 +174,9 @@ impl Live {
             self.project.apply_automation(target, value);
             self.moved = true;
         }
-        for (insert, slot, effect, target) in controllers(stored) {
+        for (insert, slot, effect, (base, amount), target) in controllers(stored) {
             let Some(level) = fx.get(insert).and_then(|chain| chain.level(slot)) else { continue };
-            let value = effect.plugin.get(pk::BASE) + effect.plugin.get(pk::AMOUNT) * level;
+            let value = effect.plugin.get(base) + effect.plugin.get(amount) * level;
             self.project.apply_automation(target, value.clamp(0.0, 1.0));
             self.moved = true;
         }
@@ -340,7 +339,7 @@ impl Renderer {
             + mix.waiting.capacity()
             + mix.spans.capacity()
             + mix.slides.capacity();
-        let notes = self.voices.capacity() + self.events.capacity() + self.chord.capacity() + self.clicks.capacity();
+        let notes = self.voices.capacity() + self.events.capacity() + self.chord.capacity() + self.clicks.capacity() + self.gates.capacity();
         scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity()
     }
 

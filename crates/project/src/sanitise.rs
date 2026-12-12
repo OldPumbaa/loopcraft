@@ -316,13 +316,12 @@ impl Project {
         let mut kept = links.iter();
         r.keep(&mut self.controllers, "a controller link to nothing the project has was dropped", |_| kept.next() == Some(&true));
         r.cap(&mut self.controllers, MAX_LINKS, "a controller link past the most a project holds was dropped");
-        // A link is a Peak Controller's, and to something the project has.
-        let linked =
-            |slot: &crate::EffectSlot| slot.plugin.kind == PluginKind::PeakController && slot.link.as_ref().is_some_and(|target| self.can_link(target));
+        // A link is a controller's, and to something the project has.
+        let linked = |slot: &crate::EffectSlot| slot.plugin.kind.controller().is_some() && slot.link.as_ref().is_some_and(|target| self.can_link(target));
         let dead: Vec<bool> = self.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.link.is_some() && !linked(slot)).collect();
         for (slot, _) in self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).zip(&dead).filter(|(_, dead)| **dead) {
             slot.link = None;
-            r.say("a peak controller's link to nothing the project has was cleared", 1);
+            r.say("a controller's link to nothing the project has was cleared", 1);
         }
 
         r.arrangements(self);
@@ -505,7 +504,7 @@ mod tests {
         p.mixer[1].effects =
             vec![slot(PluginKind::PeakController, volume(2)), slot(PluginKind::PeakController, volume(999)), slot(PluginKind::PeakController, Target::Tempo)];
         p.mixer[2].effects = vec![slot(PluginKind::Reverb, volume(2))];
-        assert_eq!(p.sanitise(), ["a peak controller's link to nothing the project has was cleared (3 times)"]);
+        assert_eq!(p.sanitise(), ["a controller's link to nothing the project has was cleared (3 times)"]);
         let links: Vec<_> = p.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.link.clone()).collect();
         assert_eq!(links, [Some(volume(2)), None, None, None]);
         // The link is part of the file, and a slot without one writes nothing of it.

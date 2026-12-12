@@ -1,8 +1,8 @@
-//! Plugin delay compensation, the Maximizer's look-ahead that needs it, and the Peak Controller.
+//! Plugin delay compensation, the Maximizer's look-ahead that needs it, and the Peak and Envelope Controllers.
 
 use super::tests_more::{plugin_with, rms, sine, through};
 use super::*;
-use loopcraft_project::{Channel, EffectSlot, Note, Plugin, PluginKind, STEP, Send, maximizer as mx, peak_controller as pk};
+use loopcraft_project::{Channel, EffectSlot, Note, Plugin, PluginKind, STEP, Send, envelope_controller as ev, maximizer as mx, peak_controller as pk};
 
 const RATE: u32 = 44100;
 /// Five milliseconds at [`RATE`], as the Maximizer rounds them.
@@ -284,4 +284,98 @@ fn a_peak_controller_ducks_another_track_on_every_hit_and_lets_it_back_up() {
     let warm = r.load.allocations;
     play(&mut r);
     assert_eq!(r.load.allocations, warm);
+}
+
+/// A silent channel 1 with a note on every beat, and a held pad on mixer track 2 whose fader an
+/// Envelope Controller on track 3 drives from nothing up to full, set by `set`.
+fn enveloped(set: &[(usize, f32)]) -> Project {
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    p.channels[0].volume = 0.0;
+    let beat = p.channels[0].id;
+    p.patterns[0].notes.insert(beat, beats());
+    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    p.patterns[0].notes.insert(p.channels[pad].id, vec![Note { len: 16 * STEP, ..Note::default() }]);
+    let shape = [(ev::ATTACK, 1.0), (ev::DECAY, 40.0), (ev::SUSTAIN, 0.0), (ev::RELEASE, 20.0), (ev::BASE, 0.0), (ev::AMOUNT, 1.0)];
+    let mut envelope = plugin_with(PluginKind::EnvelopeController, &shape);
+    for &(param, value) in set {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![EffectSlot { link: Some(Target::InsertVolume { insert: 2 }), ..slot(envelope) }];
+    p
+}
+
+#[test]
+fn an_envelope_controller_moves_its_link_along_the_envelope_of_every_triggering_note() {
+    let bank = Arc::new(SampleBank::new());
+    let energy = |out: &AudioBuffer, from: f64, to: f64| out.channels[0][(from * 44100.0) as usize..(to * 44100.0) as usize].iter().map(|s| s * s).sum::<f32>();
+    let mut unlinked = enveloped(&[]);
+    unlinked.mixer[3].effects[0].link = None;
+    let alone = offline(&unlinked, &bank);
+    assert!(energy(&alone, 0.3, 0.45) > 0.1, "unlinked, the pad plays untouched");
+
+    // Every note of channel 1 (the pattern's, and the channel's by its number) opens the pad and
+    // lets it fall away again by its decay: the fader follows each one, a block late.
+    for trigger in [&[][..], &[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0)]] {
+        let project = enveloped(trigger);
+        let out = offline(&project, &bank);
+        assert!(out.channels.iter().flatten().all(|s| s.is_finite()));
+        for beat in 0..4 {
+            let t = f64::from(beat) * 0.5;
+            let (hit, gone) = (energy(&out, t + 0.02, t + 0.06), energy(&out, t + 0.3, t + 0.45));
+            assert!(hit > gone * 20.0 && hit > 0.01, "beat {beat} ({trigger:?}): {hit} on the note, {gone} after");
+        }
+        assert_eq!(project.mixer[2].volume, 1.0, "the project itself is not written to");
+        assert_eq!(fingerprint(&out), fingerprint(&offline(&project, &bank)));
+    }
+
+    // With a sustain it holds for as long as the note does, and falls by its release after. (Set
+    // to the pattern, the pad's own long note would hold it all bar long.)
+    let held = offline(&enveloped(&[(ev::SUSTAIN, 0.6), (ev::TRIGGER, 1.0)]), &bank);
+    for beat in 0..4 {
+        let t = f64::from(beat) * 0.5;
+        let (sustained, released) = (energy(&held, t + 0.08, t + 0.12), energy(&held, t + 0.3, t + 0.45));
+        assert!(sustained > released * 20.0 && sustained > energy(&alone, t + 0.08, t + 0.12) * 0.1, "beat {beat}: {sustained} held, {released} after");
+    }
+
+    // Set to the pad's own channel, its one long note starts it once: the beats do nothing.
+    let mut own = enveloped(&[(ev::TRIGGER, 1.0)]);
+    let pad = own.channels.iter().position(|ch| ch.plugin.kind == PluginKind::TripleOsc && ch.insert == 2).unwrap_or(0);
+    own.mixer[3].effects[0].plugin.set(ev::CHANNEL, (pad + 1) as f32);
+    let own = offline(&own, &bank);
+    assert!(energy(&own, 0.02, 0.06) > 0.01 && energy(&own, 0.52, 0.56) * 20.0 < energy(&own, 0.02, 0.06));
+    // A channel the project lacks starts nothing: the fader stays at the base.
+    let none = offline(&enveloped(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 999.0)]), &bank);
+    assert!(energy(&none, 0.0, 2.0) < 1e-6);
+
+    // The live output: never allocating once warm.
+    let mut r = Renderer::new(Arc::new(enveloped(&[])), bank, RATE as f32);
+    r.play();
+    let mut block = [0.0f32; 512];
+    let mut play = |r: &mut Renderer| (0..400).for_each(|_| r.render(&mut block));
+    play(&mut r);
+    let warm = r.load.allocations;
+    play(&mut r);
+    assert_eq!(r.load.allocations, warm);
+}
+
+#[test]
+fn an_envelope_follows_its_stages_and_starts_again_from_where_it_is() {
+    let p = plugin_with(PluginKind::EnvelopeController, &[(ev::ATTACK, 10.0), (ev::DECAY, 10.0), (ev::SUSTAIN, 0.5), (ev::RELEASE, 10.0)]);
+    let mut env = crate::more::Envelope::default();
+    env.follow(&p, 1000.0, 5, |i| i == 0, |_| true);
+    assert!((env.level() - 0.5).abs() < 0.01, "half way up a 10 ms attack after 5 ms: {}", env.level());
+    env.follow(&p, 1000.0, 200, |_| false, |_| true);
+    assert!((env.level() - 0.5).abs() < 0.01, "down at the sustain: {}", env.level());
+    env.follow(&p, 1000.0, 200, |_| false, |_| false);
+    assert!(env.level() < 0.01, "released: {}", env.level());
+    // A new note rises from where the envelope stands.
+    env.follow(&p, 1000.0, 3, |i| i == 0, |_| true);
+    assert!(env.level() > 0.25 && env.level() < 0.35, "{}", env.level());
+    // Whatever it is given, the level stays a number in 0..1.
+    let mut wild = p.clone();
+    for value in wild.params.iter_mut() {
+        *value = f32::NAN;
+    }
+    env.follow(&wild, 1000.0, 100, |i| i % 7 == 0, |i| i % 3 == 0);
+    assert!((0.0..=1.0).contains(&env.level()));
 }

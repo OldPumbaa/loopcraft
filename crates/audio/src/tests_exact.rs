@@ -62,10 +62,13 @@ fn effect(kind: PluginKind) -> u64 {
 /// project: pinned where the others are, for the same reason. The effects' was re-taken once,
 /// when a tail that has died away under [`fx::FAINT`] began to be let go in silence: with that
 /// floor at zero the value before, 0x7a17_656d_2575_265f, still holds (the half second of silence
-/// in it is where ten of the effects' last bits, 300 dB down, became zeros).
+/// in it is where ten of the effects' last bits, 300 dB down, became zeros). The effects' and the
+/// stress project's were re-taken when the Envelope Controller joined the effects: it is one more
+/// in the list, and the stress project hands its tracks their effects by place in that list. With
+/// it left out of the list, the values before, 0x9db3_7b77_064c_a679 and 0x98d1_b98f_d057_ef03, still hold.
 const INSTRUMENTS: u64 = 0x1003_0e9d_02fe_bf92;
-const EFFECTS: u64 = 0x9db3_7b77_064c_a679;
-const STRESS: u64 = 0x98d1_b98f_d057_ef03;
+const EFFECTS: u64 = 0x8d5e_b034_d50f_51a9;
+const STRESS: u64 = 0x7986_1d76_fd2c_d5f5;
 
 #[test]
 fn every_instrument_and_effect_is_what_it_was_bit_for_bit() {

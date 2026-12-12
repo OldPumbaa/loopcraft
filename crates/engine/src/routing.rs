@@ -58,10 +58,10 @@ pub const COMMANDS: &[Command] = &[
     cmd("mixer.pasteEffect", "Paste effect", "", "", "insert?, slot? (replaces that slot; a new slot at the end when omitted)", paste_effect),
     cmd(
         "mixer.linkEffect",
-        "Link peak controller",
+        "Link controller",
         "",
         "",
-        "insert?, slot (a Peak Controller), target? (as automation.add takes it; the last tweaked parameter when omitted), learn? (true: the next parameter that is tweaked; false: stops waiting), clear? (true: the link goes)",
+        "insert?, slot (a Peak or Envelope Controller), target? (as automation.add takes it; the last tweaked parameter when omitted), learn? (true: the next parameter that is tweaked; false: stops waiting), clear? (true: the link goes)",
         link_effect,
     ),
     no_history(cmd("mixer.layout", "Mixer layout", "", "", "layout? (compact|wide|large; the next one when omitted)", layout)),
@@ -381,12 +381,13 @@ pub(crate) fn retarget(s: &mut Session, mut keep: impl FnMut(&mut Target) -> boo
     s.controllers.linking = None;
 }
 
-/// Sets, clears or waits for what the Peak Controller in a slot drives.
+/// Sets, clears or waits for what the controller (Peak or Envelope) in a slot drives.
 fn link_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let at = slot_at(s, p)?;
     let slot = s.project.mixer.get(at.0).ok_or_else(|| missing("mixer track", at.0))?.effects.get(at.1).ok_or_else(|| missing("effect slot", at.1))?;
-    if slot.plugin.kind != PluginKind::PeakController {
-        return Err(Error::BadParam(format!("the effect in slot {} is no Peak Controller: only that drives a parameter", at.1)));
+    let kind = slot.plugin.kind;
+    if kind.controller().is_none() {
+        return Err(Error::BadParam(format!("the effect in slot {} is no Peak or Envelope Controller: only those drive a parameter", at.1)));
     }
     if let Some(wait) = flag(p, "learn") {
         s.controllers.linking = wait.then_some(at);
@@ -400,7 +401,7 @@ fn link_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let target = if p.get("target").is_some_and(|target| !target.is_null()) { parse_target(p)? } else { crate::controllers::last_tweaked(s)? };
     let label = describe_target(&s.project, &target)?.0;
     if !s.project.can_link(&target) {
-        return Err(Error::BadParam(format!("a Peak Controller can't drive {}: the length of the song goes by it", label.to_lowercase())));
+        return Err(Error::BadParam(format!("a {} can't drive {}: the length of the song goes by it", kind.label(), label.to_lowercase())));
     }
     slot_mut(s, p)?.link = Some(target);
     Ok(json!({"linked": true, "label": label}))
@@ -1011,7 +1012,7 @@ mod tests {
         assert_eq!((s.controllers.linking, link(&s)), (Some((7, 0)), Some(((7, 0), None))));
         run(&mut s, "mixer.set", json!({"insert": 3, "volume": 0.9}));
         assert_eq!((s.controllers.linking, link(&s)), (None, Some(((7, 0), Some(Target::InsertVolume { insert: 3 })))));
-        assert_eq!(s.history().0.last(), Some(&"Link peak controller"));
+        assert_eq!(s.history().0.last(), Some(&"Link controller"));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((link(&s), s.project.mixer[3].volume), (Some(((7, 0), None)), 0.9));
         run(&mut s, "edit.redo", json!({}));
@@ -1029,6 +1030,29 @@ mod tests {
         run(&mut s, "mixer.linkEffect", json!({"insert": 7, "slot": 0, "target": {"type": "insert-volume", "insert": 3}}));
         run(&mut s, "mixer.duplicate", json!({"insert": 7, "to": 9}));
         assert_eq!(s.project.mixer[9].effects.first().map(|fx| (fx.plugin.kind.id(), fx.link.clone())), Some(("peak-controller", None)));
+    }
+
+    #[test]
+    fn an_envelope_controller_is_set_and_linked_by_the_commands_a_peak_controller_is() {
+        use loopcraft_project::{PluginKind, Target, envelope_controller as ev};
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "envelope-controller"}));
+        // Its parameters by the ids of its table, and its presets.
+        run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": "decay", "value": 321.0}));
+        run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": "trigger", "value": 1.0}));
+        let plugin = |s: &Session| s.project.mixer[2].effects[0].plugin.clone();
+        assert_eq!((plugin(&s).kind, plugin(&s).get(ev::DECAY), plugin(&s).get(ev::TRIGGER)), (PluginKind::EnvelopeController, 321.0, 1.0));
+        let listed = run(&mut s, "preset.list", json!({"kind": "envelope-controller"}));
+        assert!(listed.as_array().is_some_and(|presets| presets.len() >= 4), "{listed}");
+        run(&mut s, "preset.apply", json!({"insert": 2, "slot": 0, "name": "Filter Pluck"}));
+        assert_eq!(plugin(&s).get(ev::SUSTAIN), 0.0);
+        // Linked like a Peak Controller, to anything but the tempo.
+        let linked = run(&mut s, "mixer.linkEffect", json!({"insert": 2, "slot": 0, "target": {"type": "insert-volume", "insert": 3}}));
+        assert_eq!((linked["linked"].as_bool(), s.project.mixer[2].effects[0].link.clone()), (Some(true), Some(Target::InsertVolume { insert: 3 })));
+        assert!(s.execute("mixer.linkEffect", &json!({"insert": 2, "slot": 0, "target": {"type": "tempo"}})).is_err());
+        run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "reverb"}));
+        assert!(s.execute("mixer.linkEffect", &json!({"insert": 2, "slot": 1, "target": {"type": "insert-volume", "insert": 3}})).is_err());
     }
 
     #[test]

@@ -495,6 +495,23 @@ pub mod peak_controller {
     pub const MUTE: usize = 4;
 }
 
+/// Envelope Controller parameter indexes.
+pub mod envelope_controller {
+    /// The envelope a note starts: ms for attack, decay and release, 0..1 for sustain.
+    pub const ATTACK: usize = 0;
+    pub const DECAY: usize = 1;
+    pub const SUSTAIN: usize = 2;
+    pub const RELEASE: usize = 3;
+    /// Where the linked parameter stands while no note plays, on its 0..1 scale.
+    pub const BASE: usize = 4;
+    /// How far the top of the envelope moves it from there: down when negative.
+    pub const AMOUNT: usize = 5;
+    /// What starts the envelope: 0 every note that plays (the pattern's), 1 the notes of [`CHANNEL`].
+    pub const TRIGGER: usize = 6;
+    /// The channel rack's channel whose notes start it, counted from 1.
+    pub const CHANNEL: usize = 7;
+}
+
 /// Loudness Meter parameter indexes, and what it reports.
 pub mod loudness {
     /// The loudness aimed for, in LUFS: the editor shows how far off the song is.
@@ -1003,6 +1020,17 @@ const PEAK_CONTROLLER: &[ParamDesc] = &[
     choice("mute", "Mute", OFF_ON, 0.0),
 ];
 
+const ENVELOPE_CONTROLLER: &[ParamDesc] = &[
+    p("attack", "Attack (ms)", 0.0, 2000.0, 5.0),
+    p("decay", "Decay (ms)", 1.0, 5000.0, 200.0),
+    p("sustain", "Sustain", 0.0, 1.0, 0.5),
+    p("release", "Release (ms)", 1.0, 5000.0, 200.0),
+    p("base", "Base", 0.0, 1.0, 0.0),
+    p("amount", "Amount", -1.0, 1.0, 1.0),
+    choice("trigger", "Trigger", &["Pattern", "Channel"], 0.0),
+    p("channel", "Channel", 1.0, 999.0, 1.0),
+];
+
 const LOUDNESS: &[ParamDesc] = &[p("target", "Target (LUFS)", -36.0, 0.0, -14.0)];
 
 const TUNER: &[ParamDesc] = &[p("reference", "A (Hz)", 415.0, 466.0, 440.0)];
@@ -1123,6 +1151,7 @@ pub enum PluginKind {
     ToneGen,
     PeakController,
     DrumPads,
+    EnvelopeController,
     /// An instrument of another maker's, installed on the computer ([`Plugin::hosted`]).
     HostedInstrument,
     /// An effect of another maker's, installed on the computer ([`Plugin::hosted`]).
@@ -1182,6 +1211,7 @@ impl PluginKind {
         PluginKind::ToneGen,
         PluginKind::PeakController,
         PluginKind::DrumPads,
+        PluginKind::EnvelopeController,
     ];
 
     pub fn is_generator(self) -> bool {
@@ -1206,6 +1236,16 @@ impl PluginKind {
                 | DrumPads
                 | HostedInstrument
         )
+    }
+
+    /// A controller (the Peak and Envelope Controllers), which drives what its slot links to
+    /// ([`crate::EffectSlot::link`]): the indexes of its base and amount. `None` for any other kind.
+    pub fn controller(self) -> Option<(usize, usize)> {
+        match self {
+            PluginKind::PeakController => Some((peak_controller::BASE, peak_controller::AMOUNT)),
+            PluginKind::EnvelopeController => Some((envelope_controller::BASE, envelope_controller::AMOUNT)),
+            _ => None,
+        }
     }
 
     /// Whether the plugin plays the file named by [`Plugin::sample`] (and is silent without it).
@@ -1270,6 +1310,7 @@ impl PluginKind {
             PluginKind::ToneGen => "Noise & Tone",
             PluginKind::PeakController => "Peak Controller",
             PluginKind::DrumPads => "Drum Pads",
+            PluginKind::EnvelopeController => "Envelope Controller",
             PluginKind::HostedInstrument => "Instrument plugin",
             PluginKind::HostedEffect => "Effect plugin",
         }
@@ -1327,6 +1368,7 @@ impl PluginKind {
             PluginKind::ToneGen => "tone-gen",
             PluginKind::PeakController => "peak-controller",
             PluginKind::DrumPads => "drum-pads",
+            PluginKind::EnvelopeController => "envelope-controller",
             PluginKind::HostedInstrument => "hosted-instrument",
             PluginKind::HostedEffect => "hosted-effect",
         }
@@ -1387,6 +1429,7 @@ impl PluginKind {
             PluginKind::ToneGen => TONE_GEN,
             PluginKind::PeakController => PEAK_CONTROLLER,
             PluginKind::DrumPads => DRUM_PADS,
+            PluginKind::EnvelopeController => ENVELOPE_CONTROLLER,
             // A hosted plugin's parameters are its own, asked of it while it is loaded.
             PluginKind::HostedInstrument | PluginKind::HostedEffect => &[],
         }

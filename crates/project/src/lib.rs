@@ -19,9 +19,9 @@ pub use bars::{Bars, Section};
 pub use curve::{AutoPoint, AutomationClip, CurveMode, DEFAULT_STEPS, LFO_BEAT_RANGE, LFO_BEATS, LFO_HZ_RANGE, Lfo, LfoShape, MAX_STEPS, simplify};
 pub use hosted::{Format, Hosted};
 pub use plugins::{
-    ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, formant, freq_shifter, granular,
-    imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer, soundfont, strings, stutter,
-    tone_gen, tuner, vocoder, wavetable,
+    ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, envelope_controller, formant,
+    freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer,
+    soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
 pub use sanitise::{CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_TICK, MAX_TRACKS, VERSION};
 pub use settings::{ARPS, ChannelSettings, DIVISIONS, Setting, division};
@@ -461,7 +461,7 @@ impl Project {
         self.mixer.get(insert)?.sends.iter().find(|send| send.to == to)
     }
 
-    /// Whether a Peak Controller can drive `target`: anything the project has that a curve can,
+    /// Whether a controller can drive `target`: anything the project has that a curve can,
     /// but the tempo, which the length of the song goes by.
     pub fn can_link(&self, target: &Target) -> bool {
         *target != Target::Tempo && self.automation_scale(target).is_some()
@@ -607,7 +607,7 @@ pub struct EffectSlot {
     /// Smart disable: the effect is left out of the render while it has nothing to work on and
     /// its tail has rung out, and is back with the first sound that reaches it.
     pub smart_disable: bool,
-    /// A Peak Controller only: what the level of its input drives ([`Project::can_link`]).
+    /// A controller only ([`PluginKind::controller`]): what its level drives ([`Project::can_link`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<Target>,
 }

@@ -201,9 +201,9 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     // A page stands in the window its plugin's widest page makes.
     let columns = if pages.is_empty() { columns } else { COLUMNS };
     let metered = matches!(plugin.kind, PluginKind::Loudness | PluginKind::Tuner);
-    // A Peak Controller, where it is, and what it drives.
+    // A controller (Peak or Envelope), where it is, and what it drives.
     let link = match target {
-        Place::Effect(insert, slot) if plugin.kind == PluginKind::PeakController => {
+        Place::Effect(insert, slot) if plugin.kind.controller().is_some() => {
             Some(((insert, slot), project.mixer.get(insert).and_then(|m| m.effects.get(slot)?.link.as_ref())))
         }
         _ => None,
