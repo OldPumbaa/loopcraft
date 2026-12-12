@@ -314,6 +314,8 @@ impl Renderer {
             self.sample_rate = *rate;
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
+            // What the Envelope Controllers heard of those notes ends with them.
+            self.gates.clear();
         }
         if let Some((project, live, bars)) = &mut staged.project {
             std::mem::swap(&mut self.project, project);

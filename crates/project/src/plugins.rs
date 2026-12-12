@@ -511,6 +511,9 @@ pub mod envelope_controller {
     /// The channel rack's channel whose notes start it, counted from 1; 0 is none (its channel
     /// was deleted). It follows its channel when the rack is edited ([`crate::Project::follow_channels`]).
     pub const CHANNEL: usize = 7;
+    /// The furthest row [`CHANNEL`] reaches: a rack is never that long, and every row up to it
+    /// is a whole number exactly and a curve level of its own.
+    pub const MAX_CHANNEL: f32 = 65_536.0;
 }
 
 /// Loudness Meter parameter indexes, and what it reports.
@@ -1029,7 +1032,7 @@ const ENVELOPE_CONTROLLER: &[ParamDesc] = &[
     p("base", "Base", 0.0, 1.0, 0.0),
     p("amount", "Amount", -1.0, 1.0, 1.0),
     choice("trigger", "Trigger", &["Pattern", "Channel"], 0.0),
-    p("channel", "Channel", 0.0, 999.0, 1.0),
+    p("channel", "Channel", 0.0, envelope_controller::MAX_CHANNEL, 1.0),
 ];
 
 const LOUDNESS: &[ParamDesc] = &[p("target", "Target (LUFS)", -36.0, 0.0, -14.0)];

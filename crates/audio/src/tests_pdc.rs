@@ -685,6 +685,50 @@ fn held_arpeggios_elsewhere_never_keep_a_note_from_its_envelope_controller() {
 }
 
 #[test]
+fn an_envelope_controller_hears_every_arpeggio_step_its_channel_still_plays() {
+    // Three keys held at once on arpeggios of a step every quarter of a sixteenth (31 ms at 120
+    // BPM, 128 steps a key): more steps than are kept. As the voices do, the steps of the key
+    // pressed last stay; the controller listens to that key's channel, and its envelope falls
+    // away between steps, so each step shows as a rise.
+    let mut p = Project { tempo: 120.0, ..keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0), (ev::DECAY, 5.0), (ev::SUSTAIN, 0.0)]) };
+    for channel in 0..2 {
+        p.channels[channel].settings.set("arp", 1.0);
+        p.channels[channel].settings.set("arp_rate", 0.0);
+    }
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+    r.note_on(0, 60, 1.0);
+    r.note_on(0, 64, 1.0);
+    r.note_on(1, 60, 1.0);
+    let level: Vec<f32> = (0..400)
+        .map(|_| {
+            blocks(&mut r, 1);
+            envelope_level(&r)
+        })
+        .collect();
+    let block = BLOCK as f64 / f64::from(RATE);
+    let top = |from: f64, to: f64| level[(from / block) as usize..(to / block) as usize].iter().fold(0.0f32, |top, l| top.max(*l));
+    // Early steps and late ones (past the 85th, 2.7 s in) alike, up to the last (4 s).
+    for (from, to) in [(0.1, 0.6), (2.9, 3.4), (3.5, 3.9)] {
+        assert!(top(from, to) > 0.5, "steps from {from} s to {to} s: {}", top(from, to));
+    }
+    // After the last step, nothing.
+    assert!(top(4.2, 4.6) < 0.05, "{}", top(4.2, 4.6));
+}
+
+#[test]
+fn an_envelope_controller_lets_go_of_the_notes_a_new_sample_rate_ends() {
+    let mut r = Renderer::new(Arc::new(keyed(&[])), Arc::new(SampleBank::new()), RATE as f32);
+    r.note_on(0, 60, 1.0);
+    blocks(&mut r, 4);
+    assert!(envelope_level(&r) > 0.9);
+    // The device changes rate: the held note is gone, and the envelope with it.
+    r.set_sample_rate(48000.0);
+    assert!(r.gates.is_empty());
+    blocks(&mut r, 20);
+    assert!(envelope_level(&r) < 0.05, "{}", envelope_level(&r));
+}
+
+#[test]
 fn a_controller_switches_another_on_a_block_late_whatever_their_order() {
     let bank = Arc::new(SampleBank::new());
     // The beats' controller stored off, and a second one that stands at full (Base 1, Amount 0)

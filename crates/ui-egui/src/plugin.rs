@@ -954,9 +954,11 @@ mod tests {
         use crate::rig::Rig;
         let mut session = loopcraft_engine::Session::default();
         session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "envelope-controller"})).unwrap();
-        // A rack far longer than the window is tall.
-        while session.project.channels.len() < 80 {
-            session.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        // A rack far longer than the window is tall, and than a thousand rows.
+        let project = Arc::make_mut(&mut session.project);
+        while project.channels.len() < 1005 {
+            let at = project.channels.len();
+            project.add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() });
         }
         let mut rig = Rig::with(session, 1.0 / 60.0);
         rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
@@ -966,16 +968,22 @@ mod tests {
         assert_eq!(set(&rig), 1.0);
         // Every channel of the rack by its number and name, and None; the list scrolls.
         rig.click(picker);
-        assert!(rig.has(&format!("{list}.none")) && (1..=80).all(|n| rig.has(&format!("{list}.ch{n}"))));
-        let (top, bottom) = (rig.rect(&format!("{list}.none")), rig.rect(&format!("{list}.ch80")));
+        assert!(rig.has(&format!("{list}.none")) && (1..=1005).all(|n| rig.has(&format!("{list}.ch{n}"))));
+        let (top, bottom) = (rig.rect(&format!("{list}.none")), rig.rect(&format!("{list}.ch1005")));
         assert!(bottom.top() - top.top() > 400.0, "the last is out of sight before the list scrolls");
-        rig.click(&format!("{list}.ch80"));
-        assert_eq!(set(&rig), 80.0);
-        rig.click(picker);
-        rig.click(&format!("{list}.ch3"));
+        // (Scrolled to, a row is picked in a frame after the click.)
+        let pick = |rig: &mut Rig, item: &str| {
+            if !rig.has(&format!("{list}.none")) {
+                rig.click(picker);
+            }
+            rig.click(&format!("{list}.{item}"));
+            rig.frames(3);
+        };
+        pick(&mut rig, "ch1005");
+        assert_eq!(set(&rig), 1005.0);
+        pick(&mut rig, "ch3");
         assert_eq!(set(&rig), 3.0);
-        rig.click(picker);
-        rig.click(&format!("{list}.none"));
+        pick(&mut rig, "none");
         assert_eq!(set(&rig), 0.0);
         // Right-click has what every knob has: an automation clip of it, or a controller for it.
         let at = rig.rect(picker).center();

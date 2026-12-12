@@ -226,19 +226,23 @@ pub struct Renderer {
     touches: Vec<(usize, Note)>,
     /// The notes started and not yet over, for the Envelope Controllers ([`Renderer::envelopes`]).
     gates: Vec<Gate>,
+    /// How many gates have been started, the last one's [`Gate::seq`].
+    gate_seq: u64,
 }
 
 /// A note as an Envelope Controller hears it: the id of the channel that plays it (which stays
 /// its own as the rack is edited), the key a player holds for it (as [`Voice::played`] has it: a
 /// transposed or layered note, or an arpeggio's, is let go by the key that was pressed), the
 /// performance lane whose clip it comes from (from 1; 0 for the song's), which ends it where the
-/// lane is cut ([`perform`]), and the frames it starts and ends at from
-/// the start of the next block (its end is infinite while a player holds it).
+/// lane is cut ([`perform`]), the order it was started in (`seq`, the oldest making way when
+/// there is no room), and the frames it starts and ends at from the start of the next block (its
+/// end is infinite while a player holds it).
 #[derive(Clone, Copy)]
 struct Gate {
     id: u32,
     played: Option<(usize, u8)>,
     lane: usize,
+    seq: u64,
     on: f64,
     off: f64,
 }
@@ -342,6 +346,7 @@ impl Renderer {
             bends: Vec::new(),
             touches: Vec::with_capacity(MAX_TOUCHES),
             gates: Vec::with_capacity(MAX_VOICES),
+            gate_seq: 0,
         };
         // As for any project it is given later: its effect chains and scratch are made here.
         let staged = renderer.basis().stage(project);
@@ -816,13 +821,15 @@ impl Renderer {
     /// longer than their spacing) only the last one's is heard.
     fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(usize, u8)>, seed: u32) {
         let Some(ch) = channels.get(e.channel) else { return };
-        let new = Gate { id: ch.id, played, lane: self.note_lane, on: at as f64, off: at as f64 + gate.max(0.0) };
+        self.gate_seq = self.gate_seq.wrapping_add(1);
+        let new = Gate { id: ch.id, played, lane: self.note_lane, seq: self.gate_seq, on: at as f64, off: at as f64 + gate.max(0.0) };
         if self.gates.len() < MAX_VOICES {
             self.gates.push(new);
-        } else if let Some(furthest) = self.gates.iter_mut().filter(|g| g.on > new.on).max_by(|a, b| a.on.total_cmp(&b.on)) {
-            // Full (held arpeggios queue many steps ahead): the step furthest off makes way for a
-            // note that starts sooner, so what is about to play is always heard.
-            *furthest = new;
+        } else if let Some(oldest) = self.gates.iter_mut().min_by_key(|g| g.seq) {
+            // Full (held arpeggios queue many steps ahead): the note started longest ago makes way,
+            // as its voice does ([`Renderer::spawn`] steals the oldest), so what is heard is
+            // what the controllers hear.
+            *oldest = new;
         }
         // A hosted instrument plays its notes itself: they wait for its block.
         if ch.plugin.kind == PluginKind::HostedInstrument {

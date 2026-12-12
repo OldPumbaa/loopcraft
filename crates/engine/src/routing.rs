@@ -1094,6 +1094,38 @@ mod tests {
     }
 
     #[test]
+    fn an_automation_clip_of_an_envelope_controllers_channel_follows_the_rack_and_reaches_any_row() {
+        use loopcraft_project::{AutoPoint, AutomationClip, Target, envelope_controller as ev};
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "envelope-controller"}));
+        // A clip that picks rows 2 and 3 in turn.
+        let target = Target::EffectParam { insert: 2, slot: 0, param: ev::CHANNEL };
+        let scale = s.project.automation_scale(&target).unwrap_or_else(|| panic!("no scale"));
+        let points = vec![AutoPoint::at(0, scale.level(2.0)), AutoPoint::at(96, scale.level(3.0))];
+        s.edit().automation.push(AutomationClip { target, points, ..AutomationClip::default() });
+        let ids = |s: &Session| s.project.channels.iter().map(|ch| ch.id).collect::<Vec<_>>();
+        let named = |s: &Session| {
+            let rows = s.project.automation[0].points.iter().map(|point| scale.units(point.value).round() as usize);
+            rows.map(|row| s.project.channels[row - 1].id).collect::<Vec<_>>()
+        };
+        let before = (ids(&s)[1], ids(&s)[2]);
+        assert_eq!(named(&s), [before.0, before.1]);
+        // Rows 2 and 3 change places, and a channel comes in above them: the clip picks the same channels.
+        run(&mut s, "channel.moveDown", json!({"channel": 1}));
+        run(&mut s, "channel.add", json!({"kind": "triple-osc", "at": 0}));
+        assert_eq!(named(&s), [before.0, before.1]);
+        // A rack longer than a thousand channels: its last row can be picked too.
+        while s.project.channels.len() < 1200 {
+            let at = s.project.channels.len();
+            s.edit().add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() });
+        }
+        run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": "channel", "value": 1200.0}));
+        assert_eq!(s.project.mixer[2].effects[0].plugin.get(ev::CHANNEL), 1200.0);
+        assert!(f32::from(u16::MAX) < ev::MAX_CHANNEL && scale.units(scale.level(1200.0)).round() == 1200.0);
+    }
+
+    #[test]
     fn solo_alone_and_the_layout() {
         let mut s = Session::default();
         let solos = |s: &Session| s.project.mixer.iter().enumerate().filter(|(_, ins)| ins.solo).map(|(i, _)| i).collect::<Vec<_>>();

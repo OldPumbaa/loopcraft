@@ -471,13 +471,35 @@ impl Project {
         if was == now {
             return;
         }
+        // A channel number as it was, as it is now; `None` for one that named no channel.
+        let follow = |number: f32| {
+            let number = number.round();
+            let id = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten()?;
+            Some(now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32))
+        };
         let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
         for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
-            let number = plugin.get(ev::CHANNEL).round();
-            let Some(id) = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten() else { continue };
-            let moved = now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32);
-            if moved != number {
+            if let Some(moved) = follow(plugin.get(ev::CHANNEL)) {
                 plugin.set(ev::CHANNEL, moved);
+            }
+        }
+        // The points of an automation clip of the number follow their channels the same way
+        // (an LFO on it, or a controller linked to it, goes by the rack's rows).
+        let chosen = |target: &Target| match *target {
+            Target::EffectParam { insert, slot, param } => {
+                param == ev::CHANNEL && self.slot(insert, slot).is_some_and(|slot| slot.plugin.kind == PluginKind::EnvelopeController)
+            }
+            _ => false,
+        };
+        let clips: Vec<usize> = self.automation.iter().enumerate().filter(|(_, clip)| chosen(&clip.target)).map(|(i, _)| i).collect();
+        for i in clips {
+            let Some(clip) = self.automation.get(i) else { continue };
+            let Some(scale) = self.automation_scale(&clip.target) else { continue };
+            let Some(clip) = self.automation.get_mut(i) else { continue };
+            for point in &mut clip.points {
+                if let Some(moved) = follow(scale.units(point.value)) {
+                    point.value = scale.level(moved);
+                }
             }
         }
     }

@@ -90,8 +90,10 @@ chooses which notes start it: **Pattern** takes every note that plays, **Channel
 the channel picked under **Channel**. Click it for the channel rack's channels by number and name, or
 **None** (a long list scrolls); right-click it, as any knob, to automate it or link a controller to
 it. Commands and scripts set the same channel by its number in the rack, counting from 1, with
-0 for none. The choice follows its channel when channels are added, cloned, moved or deleted, even
-while its notes play, and becomes **None** when that channel is deleted. Notes you play on the
+0 for none, up to row 65,536. The choice follows its channel when channels are added, cloned, moved
+or deleted, even while its notes play, and becomes **None** when that channel is deleted. So do
+the points of an automation clip of **Channel**; an LFO on such a clip, or a controller linked to
+**Channel**, picks rack rows by number instead. Notes you play on the
 keyboard trigger it too, and a key you let go ends every note it played, a layer's, a transposed
 channel's or an arpeggio's step. In a performance, stopping a clip ends what its notes hold of the
 envelope.
