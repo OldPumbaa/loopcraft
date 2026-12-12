@@ -716,6 +716,36 @@ fn an_envelope_controller_hears_every_arpeggio_step_its_channel_still_plays() {
 }
 
 #[test]
+fn a_hosted_instruments_arpeggio_never_pushes_out_what_a_built_in_one_plays() {
+    // Two built-in channels hold a key each on the same fast arpeggio, filling the voices; a
+    // hosted instrument holds a third, whose steps queue for it apart from the voices. The
+    // controller listens to the first built-in channel, whose arpeggio sounds all along.
+    let mut p = Project { tempo: 120.0, ..keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0), (ev::DECAY, 5.0), (ev::SUSTAIN, 0.0)]) };
+    p.channels[2].plugin = Plugin::new(PluginKind::HostedInstrument);
+    for channel in 0..3 {
+        p.channels[channel].settings.set("arp", 1.0);
+        p.channels[channel].settings.set("arp_rate", 0.0);
+    }
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+    for channel in 0..3 {
+        r.note_on(channel, 60, 1.0);
+    }
+    assert_eq!((r.voice_count(), r.pending.len()), (MAX_VOICES, channel::MAX_EVENTS), "the voices are full, and the hosted steps queue apart");
+    assert!(r.gates.len() <= 2 * MAX_VOICES);
+    let level: Vec<f32> = (0..400)
+        .map(|_| {
+            blocks(&mut r, 1);
+            envelope_level(&r)
+        })
+        .collect();
+    let block = BLOCK as f64 / f64::from(RATE);
+    let top = |from: f64, to: f64| level[(from / block) as usize..(to / block) as usize].iter().fold(0.0f32, |top, l| top.max(*l));
+    for (from, to) in [(0.1, 0.6), (2.0, 2.5), (3.5, 3.9)] {
+        assert!(top(from, to) > 0.5, "steps from {from} s to {to} s: {}", top(from, to));
+    }
+}
+
+#[test]
 fn an_envelope_controller_lets_go_of_the_notes_a_new_sample_rate_ends() {
     let mut r = Renderer::new(Arc::new(keyed(&[])), Arc::new(SampleBank::new()), RATE as f32);
     r.note_on(0, 60, 1.0);

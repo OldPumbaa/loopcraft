@@ -21,6 +21,9 @@ pub const MAX_TICK: Tick = u32::MAX / 2;
 pub const MAX_ARRANGEMENTS: usize = 64;
 /// Playlist tracks an arrangement holds at most.
 pub const MAX_TRACKS: usize = 500;
+/// Channels the channel rack holds at most: the furthest row a number in a plugin's parameter
+/// (an Envelope Controller's channel) names exactly, and further than any rack goes.
+pub const MAX_CHANNELS: usize = 1 << 24;
 /// Mixer tracks a project holds at most, the master included.
 pub const MAX_INSERTS: usize = 126;
 /// Effect slots per mixer track.
@@ -279,6 +282,7 @@ impl Project {
             r.say("the time signature was none the project can keep and was brought to the nearest", 1);
         }
         r.mixer(&mut self.mixer);
+        r.cap(&mut self.channels, MAX_CHANNELS, "a channel past the most the rack holds was dropped");
         r.channels(&mut self.channels, self.mixer.len());
         let given = self.give_uids();
         r.say("a hosted plugin without a copy of its own got one", given);

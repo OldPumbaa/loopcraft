@@ -472,6 +472,6 @@ Plugin id `envelope-controller`.
 | Base | `base` | 0 to 1 |  | 0 |
 | Amount | `amount` | -1 to 1 |  | 1 |
 | Trigger | `trigger` | Pattern, Channel |  | Pattern |
-| Channel | `channel` | 0 to 65536 |  | 1 |
+| Channel | `channel` | 0 to 16777216 |  | 1 |
 
 Factory presets: Filter Pluck, Chord Swell, Note Duck, Gate.

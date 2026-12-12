@@ -234,14 +234,15 @@ pub struct Renderer {
 /// its own as the rack is edited), the key a player holds for it (as [`Voice::played`] has it: a
 /// transposed or layered note, or an arpeggio's, is let go by the key that was pressed), the
 /// performance lane whose clip it comes from (from 1; 0 for the song's), which ends it where the
-/// lane is cut ([`perform`]), the order it was started in (`seq`, the oldest making way when
-/// there is no room), and the frames it starts and ends at from the start of the next block (its
-/// end is infinite while a player holds it).
+/// lane is cut ([`perform`]), whether a hosted instrument plays it, the order it was started in
+/// (`seq`; [`Renderer::keep_gate`]), and the frames it starts and ends at from the start of the
+/// next block (its end is infinite while a player holds it).
 #[derive(Clone, Copy)]
 struct Gate {
     id: u32,
     played: Option<(usize, u8)>,
     lane: usize,
+    hosted: bool,
     seq: u64,
     on: f64,
     off: f64,
@@ -345,7 +346,8 @@ impl Renderer {
             hosted_out: [Vec::new(), Vec::new()],
             bends: Vec::new(),
             touches: Vec::with_capacity(MAX_TOUCHES),
-            gates: Vec::with_capacity(MAX_VOICES),
+            // As many as there are voices, and as many for the hosted instruments' queued notes.
+            gates: Vec::with_capacity(2 * MAX_VOICES),
             gate_seq: 0,
         };
         // As for any project it is given later: its effect chains and scratch are made here.
@@ -819,25 +821,35 @@ impl Renderer {
     /// oldest held note of a channel at its polyphony limit.
     /// shortcut: a voice holds one glide, so of several legato notes scheduled at once (echoes
     /// longer than their spacing) only the last one's is heard.
+    /// Keeps `new` for the Envelope Controllers, as many of a kind (built-in instruments' notes,
+    /// hosted ones') as there is room for voices or queued notes of that kind: when they are full,
+    /// the one of its kind started longest ago makes way, as the oldest voice does
+    /// ([`Renderer::spawn`] steals it). So what is heard is what the controllers hear, and the notes
+    /// of one kind never push out the other's.
+    fn keep_gate(&mut self, new: Gate) {
+        if self.gates.iter().filter(|g| g.hosted == new.hosted).count() < MAX_VOICES {
+            self.gates.push(new);
+        } else if let Some(oldest) = self.gates.iter_mut().filter(|g| g.hosted == new.hosted).min_by_key(|g| g.seq) {
+            *oldest = new;
+        }
+    }
+
     fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(usize, u8)>, seed: u32) {
         let Some(ch) = channels.get(e.channel) else { return };
         self.gate_seq = self.gate_seq.wrapping_add(1);
-        let new = Gate { id: ch.id, played, lane: self.note_lane, seq: self.gate_seq, on: at as f64, off: at as f64 + gate.max(0.0) };
-        if self.gates.len() < MAX_VOICES {
-            self.gates.push(new);
-        } else if let Some(oldest) = self.gates.iter_mut().min_by_key(|g| g.seq) {
-            // Full (held arpeggios queue many steps ahead): the note started longest ago makes way,
-            // as its voice does ([`Renderer::spawn`] steals the oldest), so what is heard is
-            // what the controllers hear.
-            *oldest = new;
-        }
-        // A hosted instrument plays its notes itself: they wait for its block.
-        if ch.plugin.kind == PluginKind::HostedInstrument {
+        let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
+        let new = Gate { id: ch.id, played, lane: self.note_lane, hosted, seq: self.gate_seq, on: at as f64, off: at as f64 + gate.max(0.0) };
+        // A hosted instrument plays its notes itself: they wait for its block. What the Envelope
+        // Controllers hear of it is kept as that queue keeps it: a note it has no room for is
+        // dropped, and heard by none.
+        if hosted {
             if self.pending.len() < MAX_VOICES {
                 self.pending.push(Pending { channel: e.channel, key: e.key, vel: e.vel, on: at as f64, gate: gate.max(0.0), started: false, ended: false });
+                self.keep_gate(new);
             }
             return;
         }
+        self.keep_gate(new);
         let s = &ch.settings;
         let held = |v: &&mut Voice| v.channel == e.channel && v.held_at(at);
         if s.mono()

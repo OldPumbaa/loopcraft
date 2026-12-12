@@ -23,7 +23,7 @@ pub use plugins::{
     freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer,
     soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
-pub use sanitise::{CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_TICK, MAX_TRACKS, VERSION};
+pub use sanitise::{CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_CHANNELS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_TICK, MAX_TRACKS, VERSION};
 pub use settings::{ARPS, ChannelSettings, DIVISIONS, Setting, division};
 
 /// Ticks per quarter note.

@@ -1095,34 +1095,52 @@ mod tests {
 
     #[test]
     fn an_automation_clip_of_an_envelope_controllers_channel_follows_the_rack_and_reaches_any_row() {
-        use loopcraft_project::{AutoPoint, AutomationClip, Target, envelope_controller as ev};
+        use loopcraft_project::{AutoPoint, AutomationClip, Channel, CurveMode, MAX_CHANNELS, Target, envelope_controller as ev};
         let mut s = Session::default();
         let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "envelope-controller"}));
-        // A clip that picks rows 2 and 3 in turn.
+        // Two clips over rows 1 to 3: one holds row 1 up to the next point, the other is a
+        // straight line, whose middle is row 2.
         let target = Target::EffectParam { insert: 2, slot: 0, param: ev::CHANNEL };
         let scale = s.project.automation_scale(&target).unwrap_or_else(|| panic!("no scale"));
-        let points = vec![AutoPoint::at(0, scale.level(2.0)), AutoPoint::at(96, scale.level(3.0))];
-        s.edit().automation.push(AutomationClip { target, points, ..AutomationClip::default() });
-        let ids = |s: &Session| s.project.channels.iter().map(|ch| ch.id).collect::<Vec<_>>();
-        let named = |s: &Session| {
-            let rows = s.project.automation[0].points.iter().map(|point| scale.units(point.value).round() as usize);
-            rows.map(|row| s.project.channels[row - 1].id).collect::<Vec<_>>()
-        };
-        let before = (ids(&s)[1], ids(&s)[2]);
-        assert_eq!(named(&s), [before.0, before.1]);
-        // Rows 2 and 3 change places, and a channel comes in above them: the clip picks the same channels.
-        run(&mut s, "channel.moveDown", json!({"channel": 1}));
-        run(&mut s, "channel.add", json!({"kind": "triple-osc", "at": 0}));
-        assert_eq!(named(&s), [before.0, before.1]);
-        // A rack longer than a thousand channels: its last row can be picked too.
-        while s.project.channels.len() < 1200 {
-            let at = s.project.channels.len();
-            s.edit().add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() });
+        for mode in [CurveMode::Hold, CurveMode::Single] {
+            let points = vec![AutoPoint { mode, ..AutoPoint::at(0, scale.level(1.0)) }, AutoPoint::at(96, scale.level(3.0))];
+            s.edit().automation.push(AutomationClip { target: target.clone(), points, ..AutomationClip::default() });
         }
-        run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": "channel", "value": 1200.0}));
-        assert_eq!(s.project.mixer[2].effects[0].plugin.get(ev::CHANNEL), 1200.0);
-        assert!(f32::from(u16::MAX) < ev::MAX_CHANNEL && scale.units(scale.level(1200.0)).round() == 1200.0);
+        let ids = |s: &Session| s.project.channels.iter().map(|ch| ch.id).collect::<Vec<_>>();
+        // The channel clip `clip` picks at `tick`, by its id.
+        let picks = |s: &Session, clip: usize, tick: f64| {
+            let row = scale.units(s.project.automation[clip].curve_at(tick).unwrap_or(0.0)).round() as usize;
+            s.project.channels.get(row.wrapping_sub(1)).map(|ch| ch.id)
+        };
+        let was = ids(&s);
+        let picked = |s: &Session| [picks(s, 0, 0.0), picks(s, 0, 48.0), picks(s, 0, 96.0), picks(s, 1, 0.0), picks(s, 1, 48.0), picks(s, 1, 96.0)];
+        assert_eq!(picked(&s), [Some(was[0]), Some(was[0]), Some(was[2]), Some(was[0]), Some(was[1]), Some(was[2])]);
+        // Row 3 moves to the bottom and a channel comes in at the top: every point picks the channel
+        // it did, and so does a held stretch; a straight line passes the rows as they are now.
+        let last = s.project.channels.len() - 1;
+        run(&mut s, "channel.move", json!({"channel": 2, "to": last}));
+        run(&mut s, "channel.add", json!({"kind": "triple-osc", "at": 0}));
+        let now = ids(&s);
+        let [held_start, held_middle, held_end, start, middle, end] = picked(&s);
+        assert_eq!((held_start, held_middle, held_end, start, end), (Some(was[0]), Some(was[0]), Some(was[2]), Some(was[0]), Some(was[2])));
+        let middle_row = now.iter().position(|id| Some(*id) == middle).map(|at| at + 1);
+        let (first_row, last_row) = (now.iter().position(|id| *id == was[0]), now.iter().position(|id| *id == was[2]));
+        let halfway = first_row.zip(last_row).map(|(a, b)| ((a + 1 + b + 1) as f32 / 2.0).round() as usize);
+        assert!(middle_row.is_some() && middle_row == halfway, "{middle_row:?} {halfway:?}");
+
+        // Rows far past the old reach (65,536) are picked exactly, by command and by curve, up to
+        // the last row a rack holds.
+        let far = 70_001usize;
+        let first = s.project.channels.iter().map(|ch| ch.id).max().unwrap_or(0) + 1;
+        let extra = (0..far - s.project.channels.len()).map(|n| Channel { id: first + n as u32, ..Channel::default() });
+        s.edit().channels.extend(extra);
+        run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": "channel", "value": far}));
+        assert_eq!(s.project.mixer[2].effects[0].plugin.get(ev::CHANNEL), far as f32);
+        assert_eq!(ev::MAX_CHANNEL, MAX_CHANNELS as f32);
+        for row in [far as f32, ev::MAX_CHANNEL - 1.0, ev::MAX_CHANNEL] {
+            assert_eq!(scale.units(scale.level(row)), row, "row {row}");
+        }
     }
 
     #[test]

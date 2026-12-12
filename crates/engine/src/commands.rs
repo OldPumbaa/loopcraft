@@ -453,7 +453,14 @@ fn transport_mode(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---- channels ----
 
+/// Refuses a channel more once the rack holds as many as it can ([`loopcraft_project::MAX_CHANNELS`]).
+fn room_in_rack(s: &Session) -> Result<()> {
+    let max = loopcraft_project::MAX_CHANNELS;
+    if s.project.channels.len() >= max { Err(Error::BadParam(format!("the channel rack holds {max} channels at most"))) } else { Ok(()) }
+}
+
 fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
+    room_in_rack(s)?;
     let kind = plugin_kind(p, true)?;
     let mut plugin = Plugin::new(kind);
     if let Some(sample) = text(p, "sample") {
@@ -517,6 +524,7 @@ pub(crate) fn channel_ids(s: &Session) -> Vec<u32> {
 }
 
 fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
+    room_in_rack(s)?;
     let i = index(p, "channel", s.channel)?;
     let was = channel_ids(s);
     let project = s.edit();
