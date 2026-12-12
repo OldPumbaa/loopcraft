@@ -101,6 +101,9 @@ pub(crate) struct Live {
     pub project: Project,
     /// The copy holds values of the last block's automation.
     moved: bool,
+    /// What each controller of the project drives this block (`None`: nothing), worked out before
+    /// the copy is put back; made as long as the project has controllers.
+    driven: Vec<Option<f32>>,
 }
 
 impl Live {
@@ -130,7 +133,7 @@ impl Live {
                     plugin.params.push(plugin.get(missing));
                 }
             }
-            Live { project: copy, moved: false }
+            Live { project: copy, moved: false, driven: Vec::with_capacity(controllers(project).count()) }
         })
     }
 
@@ -163,10 +166,22 @@ impl Live {
     /// starts: its automation at song position `pos` (`None` while no song plays), then what each
     /// controller makes of the level its chain in `fx` followed (a Peak Controller its sound, an
     /// Envelope Controller its notes) up to the end of the block before. So a controller moves its
-    /// target one block after the sound or note that moved it: the
-    /// block is what it takes for a level to get from one mixer track to another, whatever the
-    /// order they render in. Whether anything was written: without, the block reads `stored` itself.
+    /// target one block after the sound or note that moved it: the block is what it takes for a
+    /// level to get from one mixer track to another, whatever the order they render in. Its Base
+    /// and Amount are read as the block before left them in the copy (automation and the other
+    /// controllers included), so a link to another controller's Base or Amount takes one block
+    /// too, whatever their order in the mixer. Whether anything was written: without, the block
+    /// reads `stored` itself.
     pub fn automate(&mut self, stored: &Project, pos: Option<f64>, fx: &[FxChain]) -> bool {
+        self.driven.clear();
+        for (insert, slot, _, (base, amount), _) in controllers(stored) {
+            let level = fx.get(insert).and_then(|chain| chain.level(slot));
+            let plugin = self.project.mixer.get(insert).and_then(|live| live.effects.get(slot)).map(|live| &live.plugin);
+            let value = level.zip(plugin).map(|(level, p)| p.get(base) + p.get(amount) * level).filter(|value| value.is_finite());
+            if self.driven.len() < self.driven.capacity() {
+                self.driven.push(value);
+            }
+        }
         if std::mem::take(&mut self.moved) {
             self.restore(stored);
         }
@@ -174,9 +189,8 @@ impl Live {
             self.project.apply_automation(target, value);
             self.moved = true;
         }
-        for (insert, slot, effect, (base, amount), target) in controllers(stored) {
-            let Some(level) = fx.get(insert).and_then(|chain| chain.level(slot)) else { continue };
-            let value = effect.plugin.get(base) + effect.plugin.get(amount) * level;
+        for ((.., target), value) in controllers(stored).zip(&self.driven) {
+            let Some(value) = value else { continue };
             self.project.apply_automation(target, value.clamp(0.0, 1.0));
             self.moved = true;
         }

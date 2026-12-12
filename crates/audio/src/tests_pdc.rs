@@ -379,3 +379,151 @@ fn an_envelope_follows_its_stages_and_starts_again_from_where_it_is() {
     env.follow(&wild, 1000.0, 100, |i| i % 7 == 0, |i| i % 3 == 0);
     assert!((0.0..=1.0).contains(&env.level()));
 }
+
+/// The frames of a live block in the tests below.
+const BLOCK: usize = 512;
+
+/// The level the Envelope Controller on mixer track 3, slot 0, stands at after the last block.
+fn envelope_level(r: &Renderer) -> f32 {
+    r.fx.get(3).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN)
+}
+
+/// Renders `count` blocks of `r`, and answers the peak of each.
+fn blocks(r: &mut Renderer, count: usize) -> Vec<f32> {
+    let mut out = [0.0f32; 2 * BLOCK];
+    (0..count)
+        .map(|_| {
+            r.render(&mut out);
+            out.iter().fold(0.0f32, |peak, s| peak.max(s.abs()))
+        })
+        .collect()
+}
+
+/// A project with nothing written in it and an Envelope Controller on mixer track 3 that rises
+/// and falls within milliseconds and holds at full between, set further by `set`.
+fn keyed(set: &[(usize, f32)]) -> Project {
+    let mut p = Project::default();
+    let mut envelope = plugin_with(PluginKind::EnvelopeController, &[(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)]);
+    for &(param, value) in set {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![slot(envelope)];
+    p
+}
+
+#[test]
+fn an_envelope_controller_is_let_go_by_the_key_that_was_pressed() {
+    let bank = Arc::new(SampleBank::new());
+    // A transposed channel plays 72 for the 60 that is pressed.
+    let mut transposed = keyed(&[]);
+    transposed.channels[0].settings.set("coarse", 12.0);
+    // A layer plays its child, which the controller listens to, for its own key.
+    let mut layered = keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0)]);
+    let child = layered.channels[1].id;
+    layered.channels[0].settings.layer.push(child);
+    // An arpeggio has notes still to start when the key comes up.
+    let mut arpeggio = keyed(&[]);
+    arpeggio.channels[0].settings.set("arp", 1.0);
+    for (name, p) in [("transposed", transposed), ("layered", layered), ("arpeggio", arpeggio)] {
+        let mut r = Renderer::new(Arc::new(p), bank.clone(), RATE as f32);
+        r.note_on(0, 60, 1.0);
+        blocks(&mut r, 4);
+        assert!(envelope_level(&r) > 0.9, "{name}: held, {}", envelope_level(&r));
+        r.note_off(0, 60);
+        assert!(r.gates.iter().all(|g| g.on < 0.0 && g.off.is_finite()), "{name}: nothing is held or waits to start");
+        blocks(&mut r, 40);
+        assert!(envelope_level(&r) < 0.01, "{name}: let go, {}", envelope_level(&r));
+        assert!(r.gates.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn an_envelope_controller_lets_go_where_its_note_ends_whatever_the_tempo_does_meanwhile() {
+    let bank = Arc::new(SampleBank::new());
+    // A beat-long note at 120 BPM: half a second, unless the tempo changes on the way.
+    let mut p = Project { tempo: 120.0, ..keyed(&[]) };
+    p.channels[0].volume = 0.0;
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Note { len: 4 * STEP, ..Note::default() }]);
+    let secs = |n: usize| (n * BLOCK) as f64 / f64::from(RATE);
+    for (tempo, held, gone) in [(120.0, 0.45, 0.55), (60.0, 0.7, 0.8), (240.0, 0.33, 0.43)] {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), RATE as f32);
+        r.play();
+        // A quarter of a second in (a little over), the tempo changes: the note has as many
+        // ticks left as before, now at the new tempo.
+        let (mut n, mut level) = (0, Vec::new());
+        while secs(n) < 0.25 {
+            blocks(&mut r, 1);
+            n += 1;
+        }
+        r.set_project(Arc::new(Project { tempo, ..p.clone() }));
+        while secs(n) < 1.0 {
+            blocks(&mut r, 1);
+            n += 1;
+            level.push((secs(n), envelope_level(&r)));
+        }
+        let at = |t: f64| level.iter().find(|(secs, _)| *secs >= t).map_or(f32::NAN, |(_, level)| *level);
+        assert!(at(held) > 0.9 && at(gone) < 0.05, "at {tempo} BPM: {} held at {held} s, {} at {gone} s", at(held), at(gone));
+    }
+}
+
+#[test]
+fn an_envelope_controller_hears_the_notes_before_a_stop_marker_in_its_block() {
+    let bank = Arc::new(SampleBank::new());
+    // A long note, and a stop marker a step (an eighth of a second) into the song: a single block
+    // holds both. The release is long, so what the note started is still there after it.
+    let mut p = Project { tempo: 120.0, ..keyed(&[(ev::RELEASE, 500.0)]) };
+    p.channels[0].volume = 0.0;
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Note { len: 384, ..Note::default() }]);
+    p.clips.push(Clip { track: 0, start: 0, len: 384, offset: 0, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() });
+    p.markers.push(loopcraft_project::Marker { tick: STEP, kind: MarkerKind::Stop, ..Default::default() });
+    let mut r = Renderer::new(Arc::new(p), bank, RATE as f32);
+    r.mode = PlayMode::Song;
+    r.play();
+    let mut out = vec![0.0f32; 2 * 8192];
+    r.render(&mut out);
+    assert!(!r.playing, "the marker stopped the song");
+    // Held for 5512 frames, then released for the 2680 left: e^(-2680 / 22050) of it is left.
+    assert!((envelope_level(&r) - 0.885).abs() < 0.05, "{}", envelope_level(&r));
+    // And then it falls away.
+    blocks(&mut r, 200);
+    assert!(envelope_level(&r) < 0.01 && r.gates.is_empty());
+}
+
+#[test]
+fn an_envelope_controller_moves_its_link_the_block_after_its_note() {
+    // The pad's fader stands at nothing until a beat opens it: its note's own block is silent
+    // (or for a beat after the first, as faint as the decay left it), and the next one is loud.
+    let mut r = Renderer::new(Arc::new(enveloped(&[])), Arc::new(SampleBank::new()), RATE as f32);
+    r.play();
+    let peaks = blocks(&mut r, 50);
+    // The second beat, half a second in, falls in block 43 (frames 22016 to 22527).
+    let second = 22050 / BLOCK;
+    assert_eq!(peaks[0], 0.0, "the first beat's block");
+    assert!(peaks[1] > 0.01, "the block after it: {}", peaks[1]);
+    assert!(peaks[second - 1] < 1e-4 && peaks[second] < 1e-4, "{} {}", peaks[second - 1], peaks[second]);
+    assert!(peaks[second + 1] > 0.01, "the block after the second beat: {}", peaks[second + 1]);
+}
+
+#[test]
+fn an_envelope_controller_drives_its_link_by_its_automated_amount() {
+    let bank = Arc::new(SampleBank::new());
+    let song = |amount: Option<f32>| {
+        let mut p = enveloped(&[]);
+        let clip = |track: usize, source: ClipSource| Clip { track, start: 0, len: 384, offset: 0, source, muted: false, group: 0, audio: Default::default() };
+        p.clips.push(clip(0, ClipSource::Pattern { index: 0 }));
+        if let Some(amount) = amount {
+            let target = Target::EffectParam { insert: 3, slot: 0, param: ev::AMOUNT };
+            p.automation.push(loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, amount)], ..Default::default() });
+            p.clips.push(clip(1, ClipSource::Automation { index: 0 }));
+        }
+        render_offline(Arc::new(p), bank.clone(), RATE, PlayMode::Song, 0.0)
+    };
+    let energy = |out: &AudioBuffer| out.channels[0].iter().take(RATE as usize * 2).map(|s| s * s).sum::<f32>();
+    let (stored, none, half) = (energy(&song(None)), energy(&song(Some(0.5))), energy(&song(Some(0.75))));
+    // Automated to 0 (the middle of -1..1), the envelope moves nothing; to 0.5, half as far up
+    // the fader (whose scale is not one of gain).
+    assert!(stored > 1.0 && none < 1e-6, "{stored} {none}");
+    assert!(half > 0.1 && half < stored * 0.5, "{half} against {stored}");
+}

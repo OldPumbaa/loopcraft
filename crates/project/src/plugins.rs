@@ -508,7 +508,8 @@ pub mod envelope_controller {
     pub const AMOUNT: usize = 5;
     /// What starts the envelope: 0 every note that plays (the pattern's), 1 the notes of [`CHANNEL`].
     pub const TRIGGER: usize = 6;
-    /// The channel rack's channel whose notes start it, counted from 1.
+    /// The channel rack's channel whose notes start it, counted from 1; 0 is none (its channel
+    /// was deleted). It follows its channel when the rack is edited ([`crate::Project::follow_channels`]).
     pub const CHANNEL: usize = 7;
 }
 
@@ -1028,7 +1029,7 @@ const ENVELOPE_CONTROLLER: &[ParamDesc] = &[
     p("base", "Base", 0.0, 1.0, 0.0),
     p("amount", "Amount", -1.0, 1.0, 1.0),
     choice("trigger", "Trigger", &["Pattern", "Channel"], 0.0),
-    p("channel", "Channel", 1.0, 999.0, 1.0),
+    p("channel", "Channel", 0.0, 999.0, 1.0),
 ];
 
 const LOUDNESS: &[ParamDesc] = &[p("target", "Target (LUFS)", -36.0, 0.0, -14.0)];

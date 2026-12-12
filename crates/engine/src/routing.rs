@@ -1056,6 +1056,44 @@ mod tests {
     }
 
     #[test]
+    fn an_envelope_controller_keeps_its_channel_as_the_rack_is_edited() {
+        use loopcraft_project::envelope_controller as ev;
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        for _ in 0..3 {
+            run(&mut s, "channel.add", json!({"kind": "triple-osc"}));
+        }
+        run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "envelope-controller"}));
+        run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": "channel", "value": 2.0}));
+        let id = s.project.channels[1].id;
+        // The number it shows, and the channel that is there.
+        let set = |s: &Session| s.project.mixer[2].effects[0].plugin.get(ev::CHANNEL);
+        let named = |s: &Session| s.project.channels.get((set(s) as usize).wrapping_sub(1)).map(|ch| ch.id);
+        let last = s.project.channels.len() - 1;
+        for (command, params) in [
+            ("channel.move", json!({"channel": 1, "to": last})),
+            ("channel.moveUp", json!({"channel": last})),
+            ("channel.clone", json!({"channel": 0})),
+            ("channel.add", json!({"kind": "triple-osc", "at": 0})),
+            ("channel.remove", json!({"channel": 0})),
+        ] {
+            run(&mut s, command, params.clone());
+            assert_eq!(named(&s), Some(id), "after {command} {params}: set to {}", set(&s));
+        }
+        // Undo puts back the number it had with the rack it had.
+        let before = set(&s);
+        run(&mut s, "channel.move", json!({"channel": 0, "to": 3}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((set(&s), named(&s)), (before, Some(id)));
+        // Its channel deleted, it is set to none, and stays so as others move.
+        let at = set(&s) as usize - 1;
+        run(&mut s, "channel.remove", json!({"channel": at}));
+        assert_eq!(set(&s), 0.0);
+        run(&mut s, "channel.move", json!({"channel": 0, "to": 2}));
+        assert_eq!(set(&s), 0.0);
+    }
+
+    #[test]
     fn solo_alone_and_the_layout() {
         let mut s = Session::default();
         let solos = |s: &Session| s.project.mixer.iter().enumerate().filter(|(_, ins)| ins.solo).map(|(i, _)| i).collect::<Vec<_>>();

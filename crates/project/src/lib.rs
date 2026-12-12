@@ -461,6 +461,27 @@ impl Project {
         self.mixer.get(insert)?.sends.iter().find(|send| send.to == to)
     }
 
+    /// Keeps each Envelope Controller on the channel it was set to after an edit of the channel
+    /// rack (`was` the ids of its channels as they were, in order): its channel number follows that
+    /// channel to where it is now, and is 0 (none) once the channel is gone. A number that named
+    /// no channel stays.
+    pub fn follow_channels(&mut self, was: &[u32]) {
+        use plugins::envelope_controller as ev;
+        let now: Vec<u32> = self.channels.iter().map(|ch| ch.id).collect();
+        if was == now {
+            return;
+        }
+        let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
+        for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
+            let number = plugin.get(ev::CHANNEL).round();
+            let Some(id) = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten() else { continue };
+            let moved = now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32);
+            if moved != number {
+                plugin.set(ev::CHANNEL, moved);
+            }
+        }
+    }
+
     /// Whether a controller can drive `target`: anything the project has that a curve can,
     /// but the tempo, which the length of the song goes by.
     pub fn can_link(&self, target: &Target) -> bool {
