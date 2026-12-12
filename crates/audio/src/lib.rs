@@ -816,8 +816,13 @@ impl Renderer {
     /// longer than their spacing) only the last one's is heard.
     fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(usize, u8)>, seed: u32) {
         let Some(ch) = channels.get(e.channel) else { return };
+        let new = Gate { id: ch.id, played, lane: self.note_lane, on: at as f64, off: at as f64 + gate.max(0.0) };
         if self.gates.len() < MAX_VOICES {
-            self.gates.push(Gate { id: ch.id, played, lane: self.note_lane, on: at as f64, off: at as f64 + gate.max(0.0) });
+            self.gates.push(new);
+        } else if let Some(furthest) = self.gates.iter_mut().filter(|g| g.on > new.on).max_by(|a, b| a.on.total_cmp(&b.on)) {
+            // Full (held arpeggios queue many steps ahead): the step furthest off makes way for a
+            // note that starts sooner, so what is about to play is always heard.
+            *furthest = new;
         }
         // A hosted instrument plays its notes itself: they wait for its block.
         if ch.plugin.kind == PluginKind::HostedInstrument {

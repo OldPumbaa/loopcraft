@@ -410,7 +410,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         let (id, d) = if kit { pads::knob(&tag, i, listed) } else { (format!("{tag}.{}", listed.id), *listed) };
         // An Envelope Controller's channel is picked from the rack by name, not turned to.
         let picked = if plugin.kind == PluginKind::EnvelopeController && i == envelope_controller::CHANNEL {
-            channel_picker(app, ui, cell_at(column, row), &id, &d, project, plugin.get(i))
+            channel_picker(app, ui, cell_at(column, row), &id, &d, project, plugin.get(i), automation_target(project, target, i))
         } else {
             control(app, ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i)))
         };
@@ -458,14 +458,11 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     }
 }
 
-/// One cell of a grid of parameters: a knob (for a stepped parameter, a selector) over its name
-/// and value. Returns the new value while it is being changed. `whole` values show and step as
-/// whole numbers; `driven` is what an automation clip of the parameter would drive, if it can
-/// have one.
 /// The channel an Envelope Controller listens to, in a cell of its grid: a selector that shows
-/// the channel's number in the rack and its name, and opens a menu of them all with None (0) at
-/// the top. Returns the number picked.
-fn channel_picker(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamDesc, project: &Project, value: f32) -> Option<f32> {
+/// the channel's number in the rack and its name, and opens a scrolling menu of them all with
+/// None (0) at the top; right-click has the menu of what drives it (`driven`), as a knob's has.
+/// Returns the number picked.
+fn channel_picker(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamDesc, project: &Project, value: f32, driven: Value) -> Option<f32> {
     let p = ui.painter().clone();
     let number = if value.is_finite() { value.round().max(0.0) as usize } else { 0 };
     let named = number.checked_sub(1).and_then(|row| project.channels.get(row)).map(|ch| format!("{number} {}", ch.name));
@@ -477,28 +474,38 @@ fn channel_picker(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: 
         id,
         selector,
         Sense::click(),
-        "Channel: click to choose the channel whose notes start the envelope (with Trigger set to Channel)",
+        "Channel: click to choose the channel whose notes start the envelope (with Trigger set to Channel), right-click to automate or link a controller",
     );
+    mixer::target_menu(app, ui, id, driven);
     widgets::access(app, ui, resp.id, |node| {
         node.set_label(d.name);
         node.set_value(text.as_str());
     });
     widgets::lcd(&p, selector, &text, 10.0, t::ACCENT(), Align2::LEFT_CENTER);
-    let (menu, mut picked) = (format!("{id}.menu"), None);
-    egui::Popup::menu(&resp).show(|ui| {
-        if widgets::menu_item(app, ui, &menu, "none", "None", true) {
-            picked = Some(0.0);
-        }
-        for (row, ch) in project.channels.iter().enumerate().take(d.max as usize) {
-            if widgets::menu_item(app, ui, &menu, &format!("ch{}", row + 1), &format!("{} {}", row + 1, ch.name), true) {
-                picked = Some((row + 1) as f32);
+    // (`{id}.menu` is the right-click menu, as on a knob.)
+    let (menu, mut picked) = (format!("{id}.list"), None);
+    // A popup of its own: the right-click menu has the control's.
+    egui::Popup::menu(&resp).id(egui::Id::new((id, "list"))).show(|ui| {
+        // As tall as a mixer menu at most: a long rack scrolls.
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            if widgets::menu_item(app, ui, &menu, "none", "None", true) {
+                picked = Some(0.0);
             }
-        }
+            for (row, ch) in project.channels.iter().enumerate().take(d.max as usize) {
+                if widgets::menu_item(app, ui, &menu, &format!("ch{}", row + 1), &format!("{} {}", row + 1, ch.name), true) {
+                    picked = Some((row + 1) as f32);
+                }
+            }
+        });
     });
     p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, d.name, font(10.0), t::TEXT());
     picked
 }
 
+/// One cell of a grid of parameters: a knob (for a stepped parameter, a selector) over its name
+/// and value. Returns the new value while it is being changed. `whole` values show and step as
+/// whole numbers; `driven` is what an automation clip of the parameter would drive, if it can
+/// have one.
 /// An installed plugin's window: what it is, whether it plays, and the button that shows its own
 /// editor, where its knobs are.
 fn installed(app: &mut LoopcraftApp, ui: &mut Ui, target: Place, hosted: &Hosted) {
@@ -947,21 +954,38 @@ mod tests {
         use crate::rig::Rig;
         let mut session = loopcraft_engine::Session::default();
         session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "envelope-controller"})).unwrap();
+        // A rack far longer than the window is tall.
+        while session.project.channels.len() < 80 {
+            session.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        }
         let mut rig = Rig::with(session, 1.0 / 60.0);
         rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
         rig.frames(3);
-        let (picker, menu) = ("plugin.Effect(1, 0).channel", "plugin.Effect(1, 0).channel.menu");
+        let (picker, list) = ("plugin.Effect(1, 0).channel", "plugin.Effect(1, 0).channel.list");
         let set = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].plugin.get(envelope_controller::CHANNEL);
-        let channels = rig.app().session.project.channels.len();
-        assert!(channels >= 3 && set(&rig) == 1.0);
-        // Every channel of the rack by its number and name, and None.
+        assert_eq!(set(&rig), 1.0);
+        // Every channel of the rack by its number and name, and None; the list scrolls.
         rig.click(picker);
-        assert!(rig.has(&format!("{menu}.none")) && (1..=channels).all(|n| rig.has(&format!("{menu}.ch{n}"))));
-        rig.click(&format!("{menu}.ch3"));
+        assert!(rig.has(&format!("{list}.none")) && (1..=80).all(|n| rig.has(&format!("{list}.ch{n}"))));
+        let (top, bottom) = (rig.rect(&format!("{list}.none")), rig.rect(&format!("{list}.ch80")));
+        assert!(bottom.top() - top.top() > 400.0, "the last is out of sight before the list scrolls");
+        rig.click(&format!("{list}.ch80"));
+        assert_eq!(set(&rig), 80.0);
+        rig.click(picker);
+        rig.click(&format!("{list}.ch3"));
         assert_eq!(set(&rig), 3.0);
         rig.click(picker);
-        rig.click(&format!("{menu}.none"));
+        rig.click(&format!("{list}.none"));
         assert_eq!(set(&rig), 0.0);
+        // Right-click has what every knob has: an automation clip of it, or a controller for it.
+        let at = rig.rect(picker).center();
+        rig.pick(at, &format!("{picker}.menu"), "createAutomationClip");
+        let clips = &rig.app().session.project.automation;
+        assert!(
+            clips.iter().any(|clip| clip.target == loopcraft_project::Target::EffectParam { insert: 1, slot: 0, param: envelope_controller::CHANNEL }),
+            "{}",
+            rig.app().status
+        );
     }
 
     #[test]

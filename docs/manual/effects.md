@@ -88,7 +88,8 @@ opens on every note of a bass line, or a pad's fader that swells with each chord
 Load it on any mixer track and link it with **Link to…** as you link a Peak Controller. **Trigger**
 chooses which notes start it: **Pattern** takes every note that plays, **Channel** only the notes of
 the channel picked under **Channel**. Click it for the channel rack's channels by number and name, or
-**None**. Commands and scripts set the same channel by its number in the rack, counting from 1, with
+**None** (a long list scrolls); right-click it, as any knob, to automate it or link a controller to
+it. Commands and scripts set the same channel by its number in the rack, counting from 1, with
 0 for none. The choice follows its channel when channels are added, cloned, moved or deleted, even
 while its notes play, and becomes **None** when that channel is deleted. Notes you play on the
 keyboard trigger it too, and a key you let go ends every note it played, a layer's, a transposed
@@ -199,8 +200,9 @@ you change it.
 
 - A Peak or Envelope Controller drives one control, and not the tempo. Its target follows the level
   or the envelope one audio block late (a few milliseconds), and an automation clip or another
-  controller that moves its Base or Amount takes effect a block late too. Switched off, by hand or
-  by an automation clip, a controller leaves its target as the target is stored or automated.
+  controller that moves its Base or Amount takes effect a block late too. Switched off, by hand, by
+  an automation clip or by another controller, a controller leaves its target as the target is
+  stored or automated from the next block on, and switched on it drives it again from the next block.
 - An Envelope Controller is not triggered by audio clips.
 - A saved mixer track state (`.loopmix`) and a copy of a track to another do not keep a Peak or
   Envelope Controller's link.

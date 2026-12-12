@@ -658,3 +658,58 @@ fn an_attack_ends_at_the_top_wherever_a_block_ends() {
     split.follow(&p, 1000.0, 1, |_| false, |_| true);
     assert!((whole.level() - split.level()).abs() < 1e-6 && whole.level() < 1.0, "{} {}", whole.level(), split.level());
 }
+
+#[test]
+fn held_arpeggios_elsewhere_never_keep_a_note_from_its_envelope_controller() {
+    // Two keys held on a slow arpeggio (a step a second) queue every step they have, as many as
+    // the controller keeps notes for; the controller listens to channel 2.
+    let mut p = keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0)]);
+    p.channels[0].settings.set("arp", 1.0);
+    p.channels[0].settings.set("arp_rate", 10.0);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+    r.note_on(0, 60, 1.0);
+    r.note_on(0, 64, 1.0);
+    assert_eq!(r.gates.len(), MAX_VOICES, "the arpeggios fill what is kept");
+    // A key on channel 2 is heard all the same, and opens the envelope.
+    r.note_on(1, 60, 1.0);
+    blocks(&mut r, 4);
+    assert!(envelope_level(&r) > 0.9, "{}", envelope_level(&r));
+    assert!(r.gates.len() <= MAX_VOICES);
+    // And so a key pressed later, while the arpeggios still hold what is kept.
+    r.note_off(1, 60);
+    blocks(&mut r, 20);
+    assert!(envelope_level(&r) < 0.05, "let go: {}", envelope_level(&r));
+    r.note_on(1, 62, 1.0);
+    blocks(&mut r, 4);
+    assert!(envelope_level(&r) > 0.9, "again: {}", envelope_level(&r));
+}
+
+#[test]
+fn a_controller_switches_another_on_a_block_late_whatever_their_order() {
+    let bank = Arc::new(SampleBank::new());
+    // The beats' controller stored off, and a second one that stands at full (Base 1, Amount 0)
+    // linked to its on/off: before it in the mixer, or after.
+    let song = |switch_first: bool| {
+        let mut p = enveloped(&[]);
+        p.mixer[3].effects[0].enabled = false;
+        let switch = |driven: usize| EffectSlot {
+            link: Some(Target::EffectEnabled { insert: 3, slot: driven }),
+            ..slot(plugin_with(PluginKind::EnvelopeController, &[(ev::BASE, 1.0), (ev::AMOUNT, 0.0)]))
+        };
+        if switch_first {
+            let beats = p.mixer[3].effects.remove(0);
+            p.mixer[3].effects = vec![switch(1), beats];
+        } else {
+            p.mixer[3].effects.push(switch(0));
+        }
+        offline(&p, &bank)
+    };
+    let energy = |out: &AudioBuffer, from: f64, to: f64| out.channels[0][(from * 44100.0) as usize..(to * 44100.0) as usize].iter().map(|s| s * s).sum::<f32>();
+    let (after, before) = (song(false), song(true));
+    for beat in 1..4 {
+        let t = f64::from(beat) * 0.5;
+        let (hit, gone) = (energy(&after, t + 0.02, t + 0.06), energy(&after, t + 0.3, t + 0.45));
+        assert!(hit > 0.01 && hit > gone * 20.0, "beat {beat}: {hit} on the note, {gone} after");
+    }
+    assert_eq!(fingerprint(&after), fingerprint(&before), "the order of the two in the mixer is no matter");
+}
