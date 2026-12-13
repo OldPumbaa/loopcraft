@@ -486,14 +486,16 @@ fn channel_picker(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: 
     let (menu, mut picked) = (format!("{id}.list"), None);
     // A popup of its own: the right-click menu has the control's.
     egui::Popup::menu(&resp).id(egui::Id::new((id, "list"))).show(|ui| {
-        // As tall as a mixer menu at most: a long rack scrolls.
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            if widgets::menu_item(app, ui, &menu, "none", "None", true) {
-                picked = Some(0.0);
-            }
-            for (row, ch) in project.channels.iter().enumerate().take(d.max as usize) {
-                if widgets::menu_item(app, ui, &menu, &format!("ch{}", row + 1), &format!("{} {}", row + 1, ch.name), true) {
-                    picked = Some((row + 1) as f32);
+        // As tall as a mixer menu at most: a long rack scrolls, and only the rows in sight are
+        // made, however long it is. None is the first row, then each channel by its number.
+        let rows = 1 + project.channels.len().min(d.max as usize);
+        ui.set_min_width(CELL.x * 2.0);
+        egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, widgets::MENU_ROW_H, rows, |ui, range| {
+            for number in range {
+                let ch = number.checked_sub(1).and_then(|row| project.channels.get(row));
+                let (item, label) = ch.map_or_else(|| ("none".to_string(), "None".to_string()), |ch| (format!("ch{number}"), format!("{number} {}", ch.name)));
+                if widgets::menu_item(app, ui, &menu, &item, &label, true) {
+                    picked = Some(number as f32);
                 }
             }
         });
@@ -958,7 +960,7 @@ mod tests {
         let project = Arc::make_mut(&mut session.project);
         while project.channels.len() < 1005 {
             let at = project.channels.len();
-            project.add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() });
+            project.add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() }).unwrap();
         }
         let mut rig = Rig::with(session, 1.0 / 60.0);
         rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
@@ -966,24 +968,34 @@ mod tests {
         let (picker, list) = ("plugin.Effect(1, 0).channel", "plugin.Effect(1, 0).channel.list");
         let set = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].plugin.get(envelope_controller::CHANNEL);
         assert_eq!(set(&rig), 1.0);
-        // Every channel of the rack by its number and name, and None; the list scrolls.
+        // None, then the channels of the rack by number and name: only the rows in sight are made.
         rig.click(picker);
-        assert!(rig.has(&format!("{list}.none")) && (1..=1005).all(|n| rig.has(&format!("{list}.ch{n}"))));
-        let (top, bottom) = (rig.rect(&format!("{list}.none")), rig.rect(&format!("{list}.ch1005")));
-        assert!(bottom.top() - top.top() > 400.0, "the last is out of sight before the list scrolls");
-        // (Scrolled to, a row is picked in a frame after the click.)
-        let pick = |rig: &mut Rig, item: &str| {
-            if !rig.has(&format!("{list}.none")) {
+        assert!(rig.has(&format!("{list}.none")) && rig.has(&format!("{list}.ch1")));
+        let made = |rig: &Rig| rig.app().last_widgets.iter().filter(|(id, _)| id.starts_with(&format!("{list}."))).count();
+        assert!(made(&rig) < 40, "{} rows made", made(&rig));
+        assert!(!rig.has(&format!("{list}.ch1005")));
+        // The list scrolls to the last, and back. (A row is picked in a frame after the click.)
+        let over = rig.rect(&format!("{list}.ch3")).center();
+        let pick = |rig: &mut Rig, item: &str, dy: f32| {
+            if !rig.has(&format!("{list}.ch1")) && !rig.has(&format!("{list}.ch1000")) {
                 rig.click(picker);
             }
+            for _ in 0..200 {
+                if rig.has(&format!("{list}.{item}")) {
+                    break;
+                }
+                rig.send("ui.scroll", json!({"x": over.x, "y": over.y, "dy": dy}));
+                rig.frames(2);
+            }
+            assert!(made(rig) < 40, "{} rows made", made(rig));
             rig.click(&format!("{list}.{item}"));
             rig.frames(3);
         };
-        pick(&mut rig, "ch1005");
+        pick(&mut rig, "ch1005", -2000.0);
         assert_eq!(set(&rig), 1005.0);
-        pick(&mut rig, "ch3");
+        pick(&mut rig, "ch3", 2000.0);
         assert_eq!(set(&rig), 3.0);
-        pick(&mut rig, "none");
+        pick(&mut rig, "none", 2000.0);
         assert_eq!(set(&rig), 0.0);
         // Right-click has what every knob has: an automation clip of it, or a controller for it.
         let at = rig.rect(picker).center();

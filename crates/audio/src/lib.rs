@@ -235,7 +235,8 @@ pub struct Renderer {
 /// transposed or layered note, or an arpeggio's, is let go by the key that was pressed), the
 /// performance lane whose clip it comes from (from 1; 0 for the song's), which ends it where the
 /// lane is cut ([`perform`]), whether a hosted instrument plays it, the order it was started in
-/// (`seq`; [`Renderer::keep_gate`]), and the frames it starts and ends at from the start of the
+/// (`seq`, which its voice knows it by: [`Voice::cue`]), whether a built-in voice still plays it
+/// (`voiced`; [`Renderer::keep_gate`]), and the frames it starts and ends at from the start of the
 /// next block (its end is infinite while a player holds it).
 #[derive(Clone, Copy)]
 struct Gate {
@@ -244,6 +245,7 @@ struct Gate {
     lane: usize,
     hosted: bool,
     seq: u64,
+    voiced: bool,
     on: f64,
     off: f64,
 }
@@ -348,8 +350,9 @@ impl Renderer {
             hosted_out: [Vec::new(), Vec::new()],
             bends: Vec::new(),
             touches: Vec::with_capacity(MAX_TOUCHES),
-            // As many as there are voices, and as many for the hosted instruments' queued notes.
-            gates: Vec::with_capacity(2 * MAX_VOICES),
+            // As many as there are voices and one for the note that takes the oldest's
+            // ([`Renderer::keep_gate`]), and as many as there are hosted instruments' queued notes.
+            gates: Vec::with_capacity(2 * MAX_VOICES + 1),
             gate_seq: 0,
         };
         // As for any project it is given later: its effect chains and scratch are made here.
@@ -528,11 +531,12 @@ impl Renderer {
 
     /// Ends the voices `keep` turns down; what they held on the heap stays for the notes to come.
     fn retain_voices(&mut self, mut keep: impl FnMut(&Voice) -> bool) {
-        let spare = &mut self.spare;
+        let (spare, gates) = (&mut self.spare, &mut self.gates);
         self.voices.retain_mut(|v| {
             let kept = keep(v);
             if !kept {
                 v.reclaim(spare);
+                unvoice(gates, v);
             }
             kept
         });
@@ -578,13 +582,15 @@ impl Renderer {
         let played = Some((channel, key));
         // Its notes still to start (an arpeggio's, an echo's) never do; those that sound, held or
         // an arpeggio's step that had longer to go, end here: on a hosted instrument as on the
-        // built-in ones, and for the Envelope Controllers alike.
+        // built-in ones, and for the Envelope Controllers alike. A hosted instrument is let go of
+        // only the notes it was handed: one it has not been (its time came while it was busy) is
+        // never handed to it.
         self.pending.retain_mut(|p| {
             if p.played != played {
                 return true;
             }
             p.gate = p.gate.min((-p.on).max(0.0));
-            p.on < 0.0
+            p.started
         });
         self.gates.retain_mut(|g| {
             if g.played != played {
@@ -769,6 +775,7 @@ impl Renderer {
                     return true;
                 }
                 g.off = g.off.min(0.0);
+                g.voiced = false;
                 g.on < 0.0 && g.on < g.off
             });
         }
@@ -843,15 +850,21 @@ impl Renderer {
     /// shortcut: a voice holds one glide, so of several legato notes scheduled at once (echoes
     /// longer than their spacing) only the last one's is heard.
     /// Keeps `new` for the Envelope Controllers, as many of a kind (built-in instruments' notes,
-    /// hosted ones') as there is room for voices or queued notes of that kind: when they are full,
-    /// the one of its kind started longest ago makes way, as the oldest voice does
-    /// ([`Renderer::spawn`] steals it). So what is heard is what the controllers hear, and the notes
-    /// of one kind never push out the other's.
+    /// hosted ones') as there is room for voices or queued notes of that kind, and the notes of one
+    /// kind never push out the other's. Hosted notes are kept as their queue keeps them: when it
+    /// is full, the one started longest ago makes way. A built-in note's gate goes with its voice
+    /// ([`Renderer::spawn`] steals the oldest, and its gate with it): when they are full, what
+    /// makes way is the oldest of those no voice plays any more (one let go of by a glide, or that
+    /// rang out or never found a voice). So what is heard is what the controllers hear.
     fn keep_gate(&mut self, new: Gate) {
+        let mine = |g: &&mut Gate| g.hosted == new.hosted && (g.hosted || !g.voiced);
         if self.gates.iter().filter(|g| g.hosted == new.hosted).count() < MAX_VOICES {
             self.gates.push(new);
-        } else if let Some(oldest) = self.gates.iter_mut().filter(|g| g.hosted == new.hosted).min_by_key(|g| g.seq) {
+        } else if let Some(oldest) = self.gates.iter_mut().filter(mine).min_by_key(|g| g.seq) {
             *oldest = new;
+        } else if !new.hosted {
+            // Every one has its voice: the oldest voice makes way for the new note's.
+            self.gates.push(new);
         }
     }
 
@@ -859,7 +872,7 @@ impl Renderer {
         let Some(ch) = channels.get(e.channel) else { return };
         self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
-        let new = Gate { id: ch.id, played, lane: self.note_lane, hosted, seq: self.gate_seq, on: at as f64, off: at as f64 + gate.max(0.0) };
+        let new = Gate { id: ch.id, played, lane: self.note_lane, hosted, seq: self.gate_seq, voiced: false, on: at as f64, off: at as f64 + gate.max(0.0) };
         // A hosted instrument plays its notes itself: they wait for its block. What the Envelope
         // Controllers hear of it is kept as that queue keeps it: a note it has no room for is
         // dropped, and heard by none.
@@ -890,9 +903,13 @@ impl Renderer {
             // The voice is the new note's from here: the note it played ends where this one starts.
             if let Some(g) = self.gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
                 g.off = g.off.min((at as f64).max(g.on));
+                g.voiced = false;
             }
             v.cue = self.gate_seq;
-            return v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played);
+            v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played);
+            // A cut already waiting for the voice ends the new note there too.
+            voice_gate(&mut self.gates, v);
+            return;
         }
         // A waiting note that cuts this one off does so when its time comes. What is cut off is
         // let go for the Envelope Controllers there too.
@@ -925,7 +942,7 @@ impl Renderer {
         }
         // The new note may be cut off already, by a note waiting for its time.
         if let Some(v) = self.voices.last().filter(|v| v.cue == cue) {
-            cut_gate(&mut self.gates, v);
+            voice_gate(&mut self.gates, v);
         }
     }
 
@@ -1374,7 +1391,7 @@ impl Renderer {
         let (from, to) = (self.pitch, live.master_ratio());
         let glide = (to - from) / frames.max(1) as f32;
         self.pitch = to;
-        let (bufs, spare, bends) = (&mut self.mix.bufs, &mut self.spare, &self.bends);
+        let (bufs, spare, bends, gates) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates);
         self.voices.retain_mut(|v| {
             let mut sound = || {
                 let ch = channels.get(v.channel)?;
@@ -1399,6 +1416,7 @@ impl Renderer {
             let sounding = sound().is_some();
             if !sounding {
                 v.reclaim(spare);
+                unvoice(gates, v);
             }
             sounding
         });
@@ -1542,6 +1560,22 @@ pub const MAX_RENDER_FRAMES: usize = if cfg!(target_pointer_width = "64") { 1 <<
 /// or choke group, a closed hat): the Envelope Controllers let go of a note as it stops sounding.
 fn cut_gate(gates: &mut [Gate], v: &Voice) {
     if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
+        g.off = g.off.min(v.cut_at().max(g.on));
+    }
+}
+
+/// `v` has ended: no voice plays its note's gate any more ([`Renderer::keep_gate`]).
+fn unvoice(gates: &mut [Gate], v: &Voice) {
+    if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
+        g.voiced = false;
+    }
+}
+
+/// Gives the gate of `v`'s note to `v`: a voice plays it ([`Renderer::keep_gate`]), and it ends
+/// where `v` is already cut off ([`cut_gate`]).
+fn voice_gate(gates: &mut [Gate], v: &Voice) {
+    if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
+        g.voiced = true;
         g.off = g.off.min(v.cut_at().max(g.on));
     }
 }

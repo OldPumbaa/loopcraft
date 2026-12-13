@@ -839,12 +839,15 @@ impl Project {
         self.channels.len().saturating_add(count) <= MAX_CHANNELS
     }
 
-    /// Appends a channel under a fresh id and returns its index. Past the rack's room
-    /// ([`Project::has_room_for_channels`]), which its caller asks first, it is dropped on load.
-    pub fn add_channel(&mut self, mut channel: Channel) -> usize {
+    /// Appends a channel under a fresh id and returns its index; `None`, and nothing added, when
+    /// the rack is full ([`Project::has_room_for_channels`]: what adds several asks that first).
+    pub fn add_channel(&mut self, mut channel: Channel) -> Option<usize> {
+        if !self.has_room_for_channels(1) {
+            return None;
+        }
         channel.id = self.channels.iter().map(|c| c.id).max().map_or(1, |m| m.saturating_add(1));
         self.channels.push(channel);
-        self.channels.len() - 1
+        Some(self.channels.len() - 1)
     }
 
     /// Playback length of a pattern: the bars it is set to, else its notes rounded up to whole

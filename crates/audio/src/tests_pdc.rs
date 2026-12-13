@@ -26,7 +26,7 @@ fn clicks() -> (Project, Arc<SampleBank>) {
     let mut p = Project { tempo: 120.0, ..Project::default() };
     for insert in [1, 2] {
         let plugin = Plugin { sample: "click".into(), ..Plugin::new(PluginKind::Sampler) };
-        let ch = p.add_channel(Channel { plugin, insert, volume: 0.4, ..Channel::default() });
+        let ch = p.add_channel(Channel { plugin, insert, volume: 0.4, ..Channel::default() }).unwrap();
         p.patterns[0].notes.insert(p.channels[ch].id, beats());
     }
     let mut bank = SampleBank::new();
@@ -98,7 +98,7 @@ fn a_sidechain_key_stays_with_what_it_ducks() {
     let mut p = Project { tempo: 120.0, ..Project::default() };
     let kick = p.channels[0].id;
     p.patterns[0].notes.insert(kick, beats());
-    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() }).unwrap();
     p.patterns[0].notes.insert(p.channels[pad].id, vec![Note { len: 16 * STEP, ..Note::default() }]);
     p.mixer[2].effects = vec![slot(plugin_with(PluginKind::Compressor, &[(0, -16.0), (1, 20.0), (2, 1.0), (3, 40.0), (5, 1.0)]))];
     let bank = Arc::new(SampleBank::new());
@@ -226,7 +226,7 @@ fn pumped(link: Option<Target>) -> Project {
     let mut p = Project { tempo: 120.0, ..Project::default() };
     let kick = p.channels[0].id;
     p.patterns[0].notes.insert(kick, beats());
-    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() }).unwrap();
     p.patterns[0].notes.insert(p.channels[pad].id, vec![Note { len: 16 * STEP, ..Note::default() }]);
     let follower = plugin_with(PluginKind::PeakController, &[(pk::ATTACK, 1.0), (pk::RELEASE, 60.0), (pk::BASE, 0.8), (pk::AMOUNT, -1.0), (pk::MUTE, 1.0)]);
     p.mixer[1].effects = vec![EffectSlot { link, ..slot(follower) }];
@@ -293,7 +293,7 @@ fn enveloped(set: &[(usize, f32)]) -> Project {
     p.channels[0].volume = 0.0;
     let beat = p.channels[0].id;
     p.patterns[0].notes.insert(beat, beats());
-    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() }).unwrap();
     p.patterns[0].notes.insert(p.channels[pad].id, vec![Note { len: 16 * STEP, ..Note::default() }]);
     let shape = [(ev::ATTACK, 1.0), (ev::DECAY, 40.0), (ev::SUSTAIN, 0.0), (ev::RELEASE, 20.0), (ev::BASE, 0.0), (ev::AMOUNT, 1.0)];
     let mut envelope = plugin_with(PluginKind::EnvelopeController, &shape);
@@ -773,6 +773,85 @@ fn an_envelope_controller_lets_go_of_a_note_a_mono_channel_cuts_off() {
 }
 
 #[test]
+fn a_glide_onto_a_note_already_cut_off_ends_where_the_cut_is() {
+    // A mono channel with a glide plays a long note; on another clip, a quarter of a second in,
+    // a channel of a cut group that cuts it plays, and on a third an eighth of a second in, the
+    // mono channel glides to a second long note. Both clips are laid out in one block, the cut
+    // first: the voice stops at the cut, and so does what the controller hears of the glide.
+    let song = |cut: bool| {
+        let mut p = Project { tempo: 120.0, ..keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0)]) };
+        for ch in &mut p.channels[..2] {
+            ch.plugin = Plugin::new(PluginKind::TripleOsc);
+            ch.volume = 0.0;
+        }
+        p.channels[0].settings.set("mono", 1.0);
+        p.channels[0].settings.set("porta", 50.0);
+        p.channels[0].settings.set("cut_by", 1.0);
+        p.channels[1].settings.set("cut", 1.0);
+        let (glider, cutter) = (p.channels[0].id, p.channels[1].id);
+        let long = Note { len: 8 * STEP, ..Note::default() };
+        p.patterns[0].notes.insert(glider, vec![long.clone()]);
+        if cut {
+            p.patterns[0].notes.insert(cutter, vec![Note { start: 2 * STEP, len: STEP, ..Note::default() }]);
+        }
+        p.patterns.push(loopcraft_project::Pattern::default());
+        p.patterns[1].notes.insert(glider, vec![Note { start: STEP, key: 64, ..long }]);
+        let clip = |track: usize, index: usize| Clip {
+            track,
+            start: 0,
+            len: 384,
+            offset: 0,
+            source: ClipSource::Pattern { index },
+            muted: false,
+            group: 0,
+            audio: Default::default(),
+        };
+        p.clips = vec![clip(0, 0), clip(1, 1)];
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        // A third of a second in one block.
+        let mut out = vec![0.0f32; 2 * 16384];
+        r.render(&mut out);
+        envelope_level(&r)
+    };
+    assert!(song(false) > 0.9, "without the cut the glide holds it: {}", song(false));
+    assert!(song(true) < 0.05, "let go at the cut: {}", song(true));
+}
+
+#[test]
+fn a_new_note_on_a_full_pool_takes_the_gate_of_the_voice_it_takes() {
+    // A mono channel with a glide holds a key, the oldest voice; held keys on two more channels
+    // fill the voices. A second key on the mono channel glides that oldest voice to a note that is
+    // newer than all the others, and a new key then takes that voice: the gate that goes is the
+    // glide's, and every voice that plays on keeps its own.
+    let mut p = keyed(&[]);
+    for ch in &mut p.channels[..3] {
+        ch.plugin = Plugin::new(PluginKind::TripleOsc);
+    }
+    p.channels[0].settings.set("mono", 1.0);
+    p.channels[0].settings.set("porta", 50.0);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+    r.note_on(0, 60, 1.0);
+    for n in 0..MAX_VOICES - 1 {
+        r.note_on(1 + n / 128, (n % 128) as u8, 1.0);
+    }
+    r.note_on(0, 62, 1.0);
+    blocks(&mut r, 1);
+    assert_eq!(r.voice_count(), MAX_VOICES);
+    let voiced = |r: &Renderer| r.voices.iter().filter(|v| v.cue != 0).all(|v| r.gates.iter().any(|g| g.seq == v.cue));
+    assert!(voiced(&r));
+    let glided = r.voices.first().map_or(0, |v| v.cue);
+    r.note_on(2, 127, 1.0);
+    assert!(voiced(&r), "every voice keeps its gate");
+    assert!(r.voices.iter().all(|v| v.cue != glided), "the glided voice was taken");
+    assert!(r.gates.iter().filter(|g| g.seq == glided).all(|g| g.off <= 0.0 && !g.voiced), "the glide's gate ended with its voice");
+    assert!(r.gates.len() <= MAX_VOICES + 1);
+    blocks(&mut r, 1);
+    assert!(voiced(&r) && r.gates.len() <= MAX_VOICES);
+}
+
+#[test]
 fn a_hosted_instruments_arpeggio_stops_with_its_key() {
     // A hosted instrument holds a key on an arpeggio of a step a second: as the key comes up,
     // the steps still to start are never sent to it, the one it plays ends, and the controller
@@ -803,7 +882,7 @@ fn an_audio_clip_that_takes_a_voice_takes_its_note_from_the_envelope_controller(
     p.channels[0].settings.set("arp_rate", 0.0);
     let mut plugin = Plugin::new(PluginKind::Sampler);
     plugin.sample = "tone".into();
-    let ch = p.add_channel(Channel { plugin, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, ..Channel::default() }).unwrap();
     let audio = Clip {
         track: 0,
         start: 0,

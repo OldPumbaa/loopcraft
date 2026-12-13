@@ -678,7 +678,8 @@ fn place(project: &mut Project, parts: Vec<Part>, file: &Source, o: &ImportOptio
     for part in parts {
         let channel = channel_for(&part, font.map(|font| (o.soundfont.as_str(), font)), r);
         let kit = channel.plugin.kind == PluginKind::DrumMachine;
-        let index = project.add_channel(channel);
+        // (A new project has room for every part; the open one was asked for it first.)
+        let Some(index) = project.add_channel(channel) else { break };
         made.channels.push(index);
         made.sustained += part.sustained;
         notes.push((project.channels.get(index).map_or(0, |c| c.id), part.keyed(kit, r)));

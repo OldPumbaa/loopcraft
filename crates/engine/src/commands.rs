@@ -457,8 +457,13 @@ fn transport_mode(s: &mut Session, p: &Value) -> Result<Value> {
 /// of them ([`loopcraft_project::Project::has_room_for_channels`]). Every command that adds
 /// channels asks it.
 pub(crate) fn room_in_rack(s: &Session, count: usize) -> Result<()> {
-    let max = loopcraft_project::MAX_CHANNELS;
-    if s.project.has_room_for_channels(count) { Ok(()) } else { Err(Error::BadParam(format!("the channel rack holds {max} channels at most"))) }
+    if s.project.has_room_for_channels(count) { Ok(()) } else { Err(rack_full()) }
+}
+
+/// What a channel the rack has no room for is refused with
+/// ([`loopcraft_project::Project::add_channel`] adds none).
+pub(crate) fn rack_full() -> Error {
+    Error::BadParam(format!("the channel rack holds {} channels at most", loopcraft_project::MAX_CHANNELS))
 }
 
 fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -472,7 +477,7 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     // Filed under the group the rack shows, so it does not vanish as it is made.
     let group = s.view.rack.filter.clone().filter(|group| crate::steps::groups(&s.project).contains(&group.as_str())).unwrap_or_default();
     let was = channel_ids(s);
-    let end = s.edit().add_channel(Channel { name, plugin, group, ..Channel::default() });
+    let end = s.edit().add_channel(Channel { name, plugin, group, ..Channel::default() }).ok_or_else(rack_full)?;
     // `at` gives it a row among the others: they move down to make room.
     let i = index(p, "at", end)?.min(end);
     if let Some(below) = s.edit().channels.get_mut(i..) {
@@ -532,7 +537,7 @@ fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
     let project = s.edit();
     let src = project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
     let src_id = src.id;
-    let new = project.add_channel(src);
+    let new = project.add_channel(src).ok_or_else(rack_full)?;
     let new_id = project.channels.get(new).map_or(0, |c| c.id);
     for pat in &mut project.patterns {
         if let Some(notes) = pat.notes.get(&src_id).cloned() {

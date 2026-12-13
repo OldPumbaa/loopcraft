@@ -217,7 +217,7 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
         let name = found.name.chars().take(64).collect();
-        let i = s.edit().add_channel(Channel { name, plugin, ..Channel::default() });
+        let i = s.edit().add_channel(Channel { name, plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
         s.channel = i;
         return Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "uid": uid}));
     }

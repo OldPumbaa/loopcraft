@@ -179,6 +179,55 @@ fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
 }
 
 #[test]
+fn a_key_let_go_while_its_instrument_was_busy_leaves_no_note_held() {
+    use loopcraft_project::envelope_controller as ev;
+    // The stand-in instrument and an Envelope Controller that follows its notes.
+    let mut p = project();
+    let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+    for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)] {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let level = |r: &Renderer| r.fx.get(3).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN);
+    let mut out = vec![0.0; 2 * 256];
+    let shared = r.hosts().get(1).cloned();
+    let Some(shared) = shared else { panic!("the stand-in is loaded") };
+
+    // A key pressed and let go while the instrument's editor holds it: the note is never handed
+    // to it, and once it is free again it plays nothing.
+    {
+        let _busy = shared.lock().unwrap();
+        r.note_on(0, 60, 1.0);
+        r.render(&mut out);
+        r.render(&mut out);
+        r.note_off(0, 60);
+    }
+    for _ in 0..10 {
+        r.render(&mut out);
+    }
+    assert!(out.iter().all(|s| *s == 0.0), "no note is left held");
+    assert!(r.pending.is_empty());
+    assert!(level(&r) < 0.01, "and the controller let go: {}", level(&r));
+
+    // A key it was handed while free, let go while busy: it is let go of once it is free.
+    r.note_on(0, 62, 1.0);
+    r.render(&mut out);
+    assert!(out[0] > 0.0 && level(&r) > 0.5, "it sounds and the controller follows");
+    {
+        let _busy = shared.lock().unwrap();
+        r.render(&mut out);
+        r.note_off(0, 62);
+        r.render(&mut out);
+    }
+    for _ in 0..10 {
+        r.render(&mut out);
+    }
+    assert!(out.iter().all(|s| *s == 0.0) && r.pending.is_empty(), "its note off reached it");
+    assert!(level(&r) < 0.01, "{}", level(&r));
+}
+
+#[test]
 fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     use loopcraft_project::Channel;
     let mut p = project();
@@ -186,7 +235,7 @@ fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     // one straight through track 2.
     p.channels[0].insert = 1;
     p.mixer[1].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("late", 3), false), ..EffectSlot::default() });
-    let other = p.add_channel(Channel { plugin: Plugin::of_hosted(entry("held", 4), true), volume: 1.0, insert: 2, ..Channel::default() });
+    let other = p.add_channel(Channel { plugin: Plugin::of_hosted(entry("held", 4), true), volume: 1.0, insert: 2, ..Channel::default() }).unwrap();
     for ch in [0, other] {
         let id = p.channels[ch].id;
         p.patterns[0].notes.insert(id, vec![Placed { start: 2 * STEP, len: STEP, vel: 1.0, ..Placed::default() }]);
