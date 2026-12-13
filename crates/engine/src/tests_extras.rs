@@ -75,3 +75,17 @@ fn the_typing_keyboard_moves_by_octaves_within_the_midi_keys() {
     assert!(s.execute("options.keyboardOctave", &json!({})).is_err());
     assert_eq!(s.inspect()["transport"]["keyboard_octave"], -5);
 }
+
+#[test]
+fn the_keyboards_play_a_chord_of_the_kind_set_from_each_key() {
+    let mut s = Session::default();
+    assert_eq!(s.keyboard_tones(60), [60]);
+    assert_eq!(s.execute("options.keyboardChord", &json!({"kind": "minor"})).unwrap()["kind"], "minor");
+    assert_eq!(s.keyboard_tones(57), [57, 60, 64], "A minor from A");
+    s.execute("options.keyboardChord", &json!({"kind": "dom7"})).unwrap();
+    assert_eq!(s.keyboard_tones(120), [120, 124, 127], "what would pass the top key is left out");
+    assert!(s.execute("options.keyboardChord", &json!({"kind": "mystery"})).is_err());
+    assert_eq!(s.inspect()["transport"]["keyboard_chord"], "dom7");
+    s.execute("options.keyboardChord", &json!({"kind": "off"})).unwrap();
+    assert_eq!((s.keyboard_chord, s.keyboard_tones(60)), (None, vec![60]));
+}

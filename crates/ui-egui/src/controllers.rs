@@ -8,6 +8,7 @@
 
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
 use loopcraft_engine::controllers::{Controllers, Switches, relink, source_name, target_name};
+use loopcraft_engine::pianoroll::CHORDS;
 use loopcraft_midi::sync::{Cue, Follower, Rate, SyncMessage};
 use loopcraft_project::{ClipSource, ControllerLink, Project, ROOT_KEY};
 use serde_json::json;
@@ -50,7 +51,8 @@ pub(crate) struct State {
     notes: (Option<(u64, bool, usize)>, Vec<Span>),
     /// Notes sent and not yet ended: MIDI channel, key, and the tick each ends at.
     sounding: Vec<(u8, u8, f64)>,
-    /// The key or pad the pointer holds on the touch controller, and whether it is a key.
+    /// The key or pad the pointer holds on the touch controller, and whether it is a key (keys
+    /// play chords while the keyboards are set to; pads play their note).
     touch: Option<u8>,
     touch_key: bool,
     /// The keys' lowest note when the held key went down, and whether the octave has moved since:
@@ -412,7 +414,7 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     let selected = app.session.channel;
     let name = app.session.project.channels.get(selected).map_or_else(String::new, |channel| channel.name.clone());
     let previous = slot(STRIP);
-    let channel = slot(140.0);
+    let channel = slot(104.0);
     let next = slot(STRIP);
     let step = |app: &mut LoopcraftApp, by: isize| {
         if count > 0 {
@@ -452,6 +454,27 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     let hint = widgets::shortcut_hint("Typing keyboard to piano: the letters on the keys play them", "options.typingKeyboard");
     if widgets::icon_button(app, ui, "touch.typing", slot(STRIP), widgets::Icon::Keyboard, typing, t::KNOB_MARK(), &hint).clicked() {
         app.exec("options.typingKeyboard", json!({}));
+    }
+    slot(GAP);
+
+    // Chords: a key plays the chord set here from itself. Major and minor at a click, the other
+    // kinds from the list; a lit one clicked again goes back to single notes.
+    let chord = app.session.keyboard_chord;
+    for (id, kind, caption, hint) in [
+        ("touch.chordMajor", "major", "Maj", "Chords: every key plays a major chord from itself (click again for single notes)"),
+        ("touch.chordMinor", "minor", "Min", "Chords: every key plays a minor chord from itself (click again for single notes)"),
+    ] {
+        if widgets::text_button(app, ui, id, slot(36.0), caption, chord == Some(kind), hint) {
+            app.exec("options.keyboardChord", json!({"kind": if chord == Some(kind) { "off" } else { kind }}));
+        }
+    }
+    let kinds: Vec<&str> = std::iter::once("Notes").chain(CHORDS.iter().map(|(kind, _)| *kind)).collect();
+    let current = chord.and_then(|kind| kinds.iter().position(|k| *k == kind)).unwrap_or(0);
+    let shown = kinds.get(current).copied().unwrap_or("Notes");
+    let hint = "What a key plays: its note, or a chord of this kind built on it";
+    if let Some(picked) = widgets::dropdown(app, ui, "touch.chord", slot(62.0), shown, &kinds, Some(current), hint) {
+        let kind = if picked == 0 { "off" } else { kinds.get(picked).copied().unwrap_or("off") };
+        app.exec("options.keyboardChord", json!({"kind": kind}));
     }
 }
 
@@ -881,6 +904,155 @@ mod tests {
     }
 
     #[test]
+    fn chords_from_two_midi_keyboards_or_two_channels_on_one_root_each_end_with_their_own_key() {
+        /// Two MIDI inputs that deliver what the test puts in, each by its port.
+        #[derive(Clone, Default)]
+        struct Ports(Rc<RefCell<Vec<(&'static str, [u8; 3])>>>);
+        impl MidiInputHost for Ports {
+            fn ports(&self) -> Vec<String> {
+                vec!["A".into(), "B".into()]
+            }
+
+            fn open(&mut self, _: &BTreeSet<String>) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
+                self.0.borrow_mut().drain(..).filter_map(|(port, message)| Some((port.into(), MidiEvent::parse(&message)?))).collect()
+            }
+        }
+        let ports = Ports::default();
+        let mut app = LoopcraftApp::new(Session::default()).with_midi_input(Box::new(ports.clone()));
+        app.exec("options.keyboardChord", json!({"kind": "major"}));
+        let send = |app: &mut LoopcraftApp, message: (&'static str, [u8; 3])| {
+            ports.0.borrow_mut().push(message);
+            app.midi_input();
+        };
+        let held = |app: &LoopcraftApp| {
+            let mut keys: Vec<u8> = app.held.iter().map(|held| held.0).collect();
+            keys.sort_unstable();
+            keys
+        };
+        let off = |(port, [status, key, _]): (&'static str, [u8; 3])| (port, [status - 0x10, key, 0]);
+        // C from two keyboards, then from two MIDI channels of one.
+        for (a, b) in [(("A", [0x90, 60, 100]), ("B", [0x90, 60, 100])), (("A", [0x90, 60, 100]), ("A", [0x91, 60, 100]))] {
+            send(&mut app, a);
+            send(&mut app, b);
+            assert_eq!(held(&app), [60, 64, 67]);
+            send(&mut app, off(a));
+            assert_eq!(held(&app), [60, 64, 67], "{b:?} still holds C major");
+            send(&mut app, off(b));
+            assert!(held(&app).is_empty());
+        }
+    }
+
+    #[test]
+    fn with_chords_on_a_key_plays_its_chord_and_a_tone_two_chords_share_sounds_until_both_let_go() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_eframe(|_| LoopcraftApp::new(session));
+        h.run_steps(3);
+        h.state_mut().exec("view.touchController", json!({}));
+        h.run_steps(3);
+        let click = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, id: &str| {
+            let at = h.state().widgets.iter().rev().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no control '{id}' on screen")).1.center();
+            h.event(egui::Event::PointerMoved(at));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.run_steps(1);
+            }
+            h.run_steps(2);
+        };
+        let key = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, key: egui::Key, pressed: bool| {
+            h.event(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+            h.run_steps(2);
+        };
+        let held = |h: &egui_kittest::Harness<'_, LoopcraftApp>| {
+            let mut keys: Vec<u8> = h.state().held.iter().map(|held| held.0).collect();
+            keys.sort_unstable();
+            keys
+        };
+
+        click(&mut h, "touch.chordMajor");
+        assert_eq!(h.state().session.keyboard_chord, Some("major"));
+        key(&mut h, egui::Key::Z, true);
+        assert_eq!(held(&h), [60, 64, 67], "C major from Z");
+        // E major shares the E: letting go of C keeps it sounding for the E chord.
+        key(&mut h, egui::Key::C, true);
+        assert_eq!(held(&h), [60, 64, 67, 68, 71]);
+        key(&mut h, egui::Key::Z, false);
+        assert_eq!(held(&h), [64, 68, 71]);
+        // Switched to minor while E is held, letting go still ends the E major it struck.
+        click(&mut h, "touch.chordMinor");
+        assert_eq!(h.state().session.keyboard_chord, Some("minor"));
+        key(&mut h, egui::Key::C, false);
+        assert!(held(&h).is_empty());
+        key(&mut h, egui::Key::N, true);
+        assert_eq!(held(&h), [69, 72, 76], "A minor from N");
+        key(&mut h, egui::Key::N, false);
+        // Clicked again, minor goes back to single notes.
+        click(&mut h, "touch.chordMinor");
+        key(&mut h, egui::Key::Z, true);
+        assert_eq!(held(&h), [60]);
+        key(&mut h, egui::Key::Z, false);
+
+        // The touch controller's keys play the chord too; its pads keep to their own note.
+        click(&mut h, "touch.chordMajor");
+        let hold = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, id: &str, pressed: bool| {
+            let at = h.state().widgets.iter().rev().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no control '{id}' on screen")).1.center();
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run_steps(2);
+        };
+        hold(&mut h, "touch.key62", true);
+        assert_eq!(held(&h), [62, 66, 69], "D major from the D key");
+        hold(&mut h, "touch.key62", false);
+        assert!(held(&h).is_empty());
+        hold(&mut h, "touch.pad2", true);
+        assert_eq!(held(&h), [ROOT_KEY + 2], "a pad plays its note");
+        hold(&mut h, "touch.pad2", false);
+        assert!(held(&h).is_empty());
+        click(&mut h, "touch.chordMajor");
+
+        // A note held alone, then a chord over it: the chord letting go leaves the held note.
+        key(&mut h, egui::Key::C, true);
+        assert_eq!(held(&h), [64]);
+        click(&mut h, "touch.chordMajor");
+        key(&mut h, egui::Key::Z, true);
+        assert_eq!(held(&h), [60, 64, 67]);
+        key(&mut h, egui::Key::Z, false);
+        assert_eq!(held(&h), [64], "the E key still holds its E");
+        key(&mut h, egui::Key::C, false);
+        assert!(held(&h).is_empty());
+
+        // The same chord from two keyboards sounds until both let go.
+        key(&mut h, egui::Key::Z, true);
+        h.state_mut().press(crate::Source::Midi { port: 0, channel: 0, key: 60 }, 60, true, Some(0.8));
+        key(&mut h, egui::Key::Z, false);
+        assert_eq!(held(&h), [60, 64, 67], "the MIDI key still holds C major");
+        h.state_mut().press(crate::Source::Midi { port: 0, channel: 0, key: 60 }, 60, false, None);
+        assert!(held(&h).is_empty());
+
+        // Chords on two channels share no notes: each channel plays its whole chord.
+        let first = h.state().session.channel;
+        key(&mut h, egui::Key::Z, true);
+        h.state_mut().exec("channel.select", json!({"channel": first + 1}));
+        key(&mut h, egui::Key::C, true);
+        let on = |h: &egui_kittest::Harness<'_, LoopcraftApp>, channel: usize| {
+            let mut keys: Vec<u8> = h.state().held.iter().filter(|held| held.1 == channel).map(|held| held.0).collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(on(&h, first), [60, 64, 67]);
+        assert_eq!(on(&h, first + 1), [64, 68, 71], "E major whole on the second channel");
+        key(&mut h, egui::Key::Z, false);
+        assert_eq!(on(&h, first), [] as [u8; 0]);
+        assert_eq!(on(&h, first + 1), [64, 68, 71]);
+        key(&mut h, egui::Key::C, false);
+        assert!(held(&h).is_empty());
+    }
+
+    #[test]
     fn the_touch_controller_plays_and_records_through_the_selected_channel() {
         let mut session = Session::default();
         session.view.browser = false;
@@ -917,6 +1089,20 @@ mod tests {
         let notes: Vec<(u8, f32)> = project.patterns[0].notes.values().flatten().map(|n| (n.key, n.vel)).collect();
         assert_eq!(notes.iter().map(|n| n.0).collect::<Vec<_>>(), [ROOT_KEY + 2, ROOT_KEY + 1]);
         assert!(notes[0].1 > 0.95 && notes[1].1 < SOFTEST + 0.05, "{notes:?}");
+        // With chords on, a key writes its whole chord and a pad its own note.
+        h.state_mut().exec("options.keyboardChord", json!({"kind": "minor"}));
+        let key = place(&h, "touch.key62");
+        button(&mut h, key.center(), true);
+        button(&mut h, key.center(), false);
+        let pad = place(&h, "touch.pad2");
+        button(&mut h, pad.center(), true);
+        button(&mut h, pad.center(), false);
+        h.state_mut().exec("options.keyboardChord", json!({"kind": "off"}));
+        let project = h.state().session.project.clone();
+        let mut written: Vec<(u32, u8)> = project.patterns[0].notes.values().flatten().map(|n| (n.start, n.key)).collect();
+        written.sort_unstable();
+        let at = |n: usize| written.iter().filter(|w| w.0 == written[n].0).map(|w| w.1).collect::<Vec<_>>();
+        assert_eq!((at(2), at(5)), (vec![62, 65, 69], vec![ROOT_KEY + 2]), "{written:?}");
 
         // The Remote control window lists the link and removes it.
         assert!(place(&h, "remote.0").width() > 0.0);

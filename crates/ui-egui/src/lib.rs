@@ -675,6 +675,9 @@ pub struct LoopcraftApp {
     /// one is, still sounding.
     pedal: Vec<u8>,
     sustained: Vec<(usize, u8)>,
+    /// Counts the times every key was up and one went down: keys held together (a chord) are
+    /// one gesture, and what step edit writes of it is one undo step.
+    together: u64,
     /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
     /// channel of that wheel.
     bent: Option<(usize, u8)>,
@@ -725,6 +728,14 @@ fn port_id(port: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     port.hash(&mut hasher);
     hasher.finish()
+}
+
+impl Source {
+    /// Whether a key of it plays a chord while the keyboards are set to (`options.keyboardChord`):
+    /// the keys of the keyboards do, the pads play their own note.
+    fn plays_chords(self) -> bool {
+        matches!(self, Source::Typed(_) | Source::Touch | Source::Midi { .. })
+    }
 }
 
 /// A key of a keyboard held down: what holds it, and the channel and notes it struck.
@@ -842,6 +853,7 @@ impl LoopcraftApp {
             strikes: Vec::new(),
             pedal: Vec::new(),
             sustained: Vec::new(),
+            together: 0,
             bent: None,
             bound: (None, Vec::new()),
             recorder: None,
@@ -1644,11 +1656,15 @@ impl LoopcraftApp {
         self.strikes.retain(|strike| strike.source != source);
         if on {
             let channel = self.session.channel;
-            if let Some(at) = self.sustained.iter().position(|held| *held == (channel, note)) {
-                self.sustained.swap_remove(at);
-                self.sound(note, channel, false, None);
+            // A key of a keyboard plays the chord the keyboards are set to; a pad its own note.
+            let notes = if source.plays_chords() { self.session.keyboard_tones(note) } else { vec![note] };
+            for note in &notes {
+                if let Some(at) = self.sustained.iter().position(|held| *held == (channel, *note)) {
+                    self.sustained.swap_remove(at);
+                    self.sound(*note, channel, false, None);
+                }
             }
-            self.strikes.push(Strike { source, channel, notes: vec![note], vel });
+            self.strikes.push(Strike { source, channel, notes, vel });
         }
         self.settle();
     }
@@ -1708,7 +1724,11 @@ impl LoopcraftApp {
     fn sound(&mut self, note: u8, channel: usize, on: bool, vel: Option<f32>) {
         let (tick, rolling, now) = (self.transport.tick, self.rolling(), self.now);
         let grid = self.snap_grid(STEP, self.session.project.bar_ticks());
-        let key = |channel: usize| json!({"channel": channel, "key": note, "on": on, "vel": vel, "seconds": now, "grid": grid});
+        if on && self.held.is_empty() {
+            self.together += 1;
+        }
+        let drag = format!("keys{}", self.together);
+        let key = |channel: usize| json!({"channel": channel, "key": note, "on": on, "vel": vel, "seconds": now, "grid": grid, "drag": drag});
         match (on, self.held.iter().position(|h| (h.0, h.1) == (note, channel))) {
             (true, None) => {
                 self.exec("record.key", key(channel));
@@ -3349,6 +3369,26 @@ mod tests {
         app.play(72, true, None);
         app.play(72, false, None);
         assert_eq!(notes(&app).last(), Some(&(3 * BEAT, 72, BEAT)));
+        // Keys held together are one undo step: Undo takes the whole chord, then the note before.
+        app.exec("options.keyboardChord", json!({"kind": "major"}));
+        app.press(Source::Typed(egui::Key::Z), 60, true, Some(0.5));
+        app.press(Source::Typed(egui::Key::Z), 60, false, None);
+        assert_eq!(notes(&app).len(), 7, "C major on the next step");
+        app.invoke("edit.undo");
+        assert_eq!(notes(&app).len(), 4);
+        app.invoke("edit.undo");
+        assert_eq!(notes(&app).len(), 3);
+        // Undone while its key is still down, the next key held with it is a step of its own.
+        app.invoke("edit.redo");
+        app.press(Source::Typed(egui::Key::Z), 60, true, Some(0.5));
+        assert_eq!(notes(&app).len(), 7);
+        app.invoke("edit.undo");
+        app.press(Source::Typed(egui::Key::X), 62, true, Some(0.5));
+        app.press(Source::Typed(egui::Key::X), 62, false, None);
+        app.press(Source::Typed(egui::Key::Z), 60, false, None);
+        assert_eq!(notes(&app).len(), 7, "D major in place of the C major undone");
+        app.invoke("edit.undo");
+        assert_eq!(notes(&app).len(), 4, "the D major alone");
     }
 
     #[test]

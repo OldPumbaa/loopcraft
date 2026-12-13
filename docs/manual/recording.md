@@ -29,6 +29,13 @@ recording was checked against a scripted clock; what needs a device was not.
   through the channel the keys play (◀ and ▶, the channel selected in the rack), and has play,
   record, the metronome and the typing keyboard's switch, so you can pick a channel and record
   without leaving the window.
+- **Chords from one key**: **Maj** and **Min** on the Touch controller's strip (or any kind from the
+  list beside them: dim, aug, sus2, sus4, maj7, min7, dom7, power, octave) make every key play that
+  chord built on itself: the typing keyboard, the Touch controller's keys and MIDI keyboards alike
+  (`options.keyboardChord`). Click the lit button again, or pick *Notes* in the list, for single
+  notes. The pads keep playing their own note. A chord ends with the key that struck it, and is
+  recorded, or written by step edit, as the notes it sounds; in step edit one **Undo** takes it
+  back whole.
 
   ![The Touch controller: a four by four grid of pads beside a two-octave piano keyboard](images/touch-controller.png)
 
