@@ -528,7 +528,10 @@ fn channel_picker(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: 
                 if row.clicked() {
                     picked = Some(number as f32);
                 }
-                if going == Some(number) && ui.clip_rect().contains_rect(row.rect) {
+                // In sight from top to bottom: a long name may run past the side, and it is the
+                // row all the same.
+                let clip = ui.clip_rect();
+                if going == Some(number) && row.rect.top() >= clip.top() && row.rect.bottom() <= clip.bottom() {
                     row.request_focus();
                     going = None;
                 }
@@ -1052,9 +1055,12 @@ mod tests {
         let mut session = loopcraft_engine::Session::default();
         session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "envelope-controller"})).unwrap();
         let project = Arc::make_mut(&mut session.project);
+        // Channel 1003 has a name far wider than the window: its row runs past the side of the list.
+        let long = format!("Extra 1002 {}", "with a very long name ".repeat(40));
         while project.channels.len() < 1005 {
             let at = project.channels.len();
-            project.add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() }).unwrap();
+            let name = if at == 1002 { long.clone() } else { format!("Extra {at}") };
+            project.add_channel(loopcraft_project::Channel { name, ..loopcraft_project::Channel::default() }).unwrap();
         }
         let mut rig = Rig::with(session, 1.0 / 60.0);
         rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
@@ -1095,6 +1101,18 @@ mod tests {
         press(&mut rig, Key::ArrowUp);
         press(&mut rig, Key::Enter);
         assert_eq!(set(&rig), 1004.0);
+        // The row whose name runs past the side takes the keyboard too, and is picked.
+        rig.h.get_by_label("Channel").focus();
+        rig.frames(3);
+        press(&mut rig, Key::Enter);
+        press(&mut rig, Key::End);
+        press(&mut rig, Key::ArrowUp);
+        press(&mut rig, Key::ArrowUp);
+        assert_eq!(focused(&rig), format!("1003 {long}"));
+        let row = rig.rect("plugin.Effect(1, 0).channel.list.ch1003");
+        assert!(row.width() > 1400.0, "wider than the window: {}", row.width());
+        press(&mut rig, Key::Enter);
+        assert_eq!(set(&rig), 1003.0);
     }
 
     #[test]

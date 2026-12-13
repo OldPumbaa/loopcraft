@@ -889,6 +889,68 @@ fn glides_on_a_full_pool_keep_the_start_of_the_note_they_glide_from() {
 }
 
 #[test]
+fn a_cut_waiting_in_a_later_block_lets_go_where_it_cuts_whatever_the_tempo_does() {
+    // Channel 2 holds a key on a slow arpeggio whose next step, blocks ahead, cuts channel 1 (its
+    // cut group). A key held on channel 1 is cut off there, and its controller lets go there: a
+    // tempo change on the way stretches what is written, not where a waiting note cuts.
+    for tempo in [120.0, 60.0, 240.0] {
+        let mut p = Project { tempo: 120.0, ..keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0)]) };
+        for ch in &mut p.channels[..2] {
+            ch.plugin = Plugin::new(PluginKind::TripleOsc);
+            ch.volume = 0.0;
+        }
+        p.channels[0].settings.set("cut_by", 1.0);
+        p.channels[1].settings.set("cut", 1.0);
+        p.channels[1].settings.set("arp", 1.0);
+        p.channels[1].settings.set("arp_rate", 10.0);
+        let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), RATE as f32);
+        r.play();
+        r.note_on(1, 48, 1.0);
+        r.note_on(0, 60, 1.0);
+        let cut = r.voices.iter().filter(|v| v.channel == 1 && v.delay > 0).map(|v| v.delay).min().unwrap_or(0);
+        assert!(cut > 8 * BLOCK, "the next step is blocks ahead: {cut}");
+        let (mut n, mut level) = (0, Vec::new());
+        while (n + 1) * BLOCK < cut + RATE as usize / 10 {
+            if n == 4 {
+                r.set_project(Arc::new(Project { tempo, ..p.clone() }));
+            }
+            blocks(&mut r, 1);
+            n += 1;
+            level.push(envelope_level(&r));
+        }
+        // The levels after the blocks that end just before the cut, and a few blocks after it.
+        let before = level[cut / BLOCK - 1];
+        let after = level[(cut + RATE as usize / 50) / BLOCK];
+        assert!(before > 0.9 && after < 0.05, "at {tempo} BPM: {before} before the cut, {after} after it");
+    }
+}
+
+#[test]
+fn a_project_without_an_envelope_controller_keeps_no_notes_for_one() {
+    // Without one, no note is kept for one; with one, they are, and those of a channel that is
+    // deleted go as the rack changes.
+    let mut none = keyed(&[]);
+    none.mixer[3].effects.clear();
+    let mut r = Renderer::new(Arc::new(none.clone()), Arc::new(SampleBank::new()), RATE as f32);
+    r.note_on(0, 60, 1.0);
+    r.note_on(1, 60, 1.0);
+    blocks(&mut r, 2);
+    assert!(r.gates.is_empty() && !r.enveloping);
+    let with = keyed(&[]);
+    r.set_project(Arc::new(with.clone()));
+    r.note_on(0, 62, 1.0);
+    r.note_on(1, 62, 1.0);
+    blocks(&mut r, 1);
+    assert!(r.enveloping && r.gates.len() >= 2);
+    let mut deleted = with.clone();
+    let gone = deleted.channels.remove(1).id;
+    r.set_project(Arc::new(deleted));
+    assert!(!r.gates.is_empty() && r.gates.iter().all(|g| g.id != gone));
+    r.set_project(Arc::new(none));
+    assert!(r.gates.is_empty());
+}
+
+#[test]
 fn a_hosted_instruments_arpeggio_stops_with_its_key() {
     // A hosted instrument holds a key on an arpeggio of a step a second: as the key comes up,
     // the steps still to start are never sent to it, the one it plays ends, and the controller

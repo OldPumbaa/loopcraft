@@ -100,9 +100,14 @@ keyboard trigger it too, and a key you let go ends every note it played, a layer
 channel's or an arpeggio's step. In a performance, stopping a clip ends what its notes hold of the
 envelope.
 
-On each note the envelope rises to the top over **Attack**, falls to **Sustain** over **Decay** and
-stays there while the note is held, then falls back over **Release** once every triggering note is
-let go. A note that starts while the envelope is still moving starts it again from where it is.
+On each note the envelope rises in a straight line to the top in the time **Attack** sets, then
+falls towards **Sustain** and stays there while the note is held, and once every triggering note
+is let go falls back towards the bottom. Those two falls are curves that slow as they arrive:
+**Decay** and **Release** set how fast they fall, not how long they take. After the time either one
+shows, about a third of the way (37 percent) is still to go; after three times as long, a twentieth;
+after five times as long, the fall is all but done. For a pluck or a duck that is back within a beat,
+set Decay or Release to a fifth of the beat or less. A note that starts while the envelope is still
+moving starts it again from where it is.
 **Base** is where the linked control stands with no note playing, and **Amount** how far the top of
 the envelope moves it from there, down when negative. The presets **Filter Pluck**, **Chord Swell**,
 **Note Duck** and **Gate** are starting points.

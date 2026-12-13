@@ -228,6 +228,9 @@ pub struct Renderer {
     gates: Vec<Gate>,
     /// How many gates have been started, the last one's [`Gate::seq`].
     gate_seq: u64,
+    /// The project has an Envelope Controller (as staged: [`realtime::Basis::stage`]). Without
+    /// one, no gates are kept and [`Renderer::envelopes`] does nothing.
+    enveloping: bool,
 }
 
 /// A note as an Envelope Controller hears it: the id of the channel that plays it (which stays
@@ -237,7 +240,10 @@ pub struct Renderer {
 /// lane is cut ([`perform`]), whether a hosted instrument plays it, the order it was started in
 /// (`seq`, which its voice knows it by: [`Voice::cue`]), whether a built-in voice still plays it
 /// (`voiced`; [`Renderer::keep_gate`]), and the frames it starts and ends at from the start of the
-/// next block (its end is infinite while a player holds it).
+/// next block: where the note ends as written (`off`, infinite while a player holds it, which a
+/// tempo change moves as it moves the note's length), and where its voice is cut off before that
+/// (`cut`: a mono or cut group's note, a glide on to the next note, which keep their frame), so
+/// that it ends at the earlier of the two ([`Gate::end`]).
 #[derive(Clone, Copy)]
 struct Gate {
     id: u32,
@@ -248,6 +254,14 @@ struct Gate {
     voiced: bool,
     on: f64,
     off: f64,
+    cut: f64,
+}
+
+impl Gate {
+    /// The frame it ends at.
+    fn end(&self) -> f64 {
+        self.off.min(self.cut)
+    }
 }
 
 /// Most touches kept for the next block; more are dropped.
@@ -358,6 +372,7 @@ impl Renderer {
             // many as there are hosted instruments' queued notes.
             gates: Vec::with_capacity(MAX_BUILT_IN_GATES + MAX_VOICES),
             gate_seq: 0,
+            enveloping: false,
         };
         // As for any project it is given later: its effect chains and scratch are made here.
         let staged = renderer.basis().stage(project);
@@ -601,7 +616,7 @@ impl Renderer {
                 return true;
             }
             g.off = g.off.min(0.0);
-            g.on < 0.0 && g.on < g.off
+            g.on < 0.0 && g.on < g.end()
         });
         // What its arpeggio and echoes had still to play goes with it.
         self.retain_voices(|v| v.played != played || v.delay == 0);
@@ -780,7 +795,7 @@ impl Renderer {
                 }
                 g.off = g.off.min(0.0);
                 g.voiced = false;
-                g.on < 0.0 && g.on < g.off
+                g.on < 0.0 && g.on < g.end()
             });
         }
         // Stretched copies go by what the project stores, never by automation.
@@ -862,7 +877,11 @@ impl Renderer {
     /// heard the block it ends in: there is room for one a voice and as many again
     /// ([`MAX_BUILT_IN_GATES`]). Only past that does one of those make way: one the controllers
     /// heard start in a block before, the one that ends first; else the one that ends first.
+    /// A project without an Envelope Controller keeps none ([`Renderer::enveloping`]).
     fn keep_gate(&mut self, new: Gate) {
+        if !self.enveloping {
+            return;
+        }
         let kept = self.gates.iter().filter(|g| g.hosted == new.hosted).count();
         if new.hosted {
             if kept < MAX_VOICES {
@@ -874,7 +893,7 @@ impl Renderer {
         }
         let unvoiced = |g: &&mut Gate| !g.hosted && !g.voiced;
         // (A note started in this block, `on` from 0, has its start still to be heard.)
-        let least = |a: &&mut Gate, b: &&mut Gate| (a.on >= 0.0).cmp(&(b.on >= 0.0)).then(a.off.total_cmp(&b.off));
+        let least = |a: &&mut Gate, b: &&mut Gate| (a.on >= 0.0).cmp(&(b.on >= 0.0)).then(a.end().total_cmp(&b.end()));
         match self.gates.iter_mut().filter(unvoiced).min_by(least) {
             Some(gone) if kept >= MAX_BUILT_IN_GATES => *gone = new,
             _ => self.gates.push(new),
@@ -885,7 +904,17 @@ impl Renderer {
         let Some(ch) = channels.get(e.channel) else { return };
         self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
-        let new = Gate { id: ch.id, played, lane: self.note_lane, hosted, seq: self.gate_seq, voiced: false, on: at as f64, off: at as f64 + gate.max(0.0) };
+        let new = Gate {
+            id: ch.id,
+            played,
+            lane: self.note_lane,
+            hosted,
+            seq: self.gate_seq,
+            voiced: false,
+            on: at as f64,
+            off: at as f64 + gate.max(0.0),
+            cut: f64::INFINITY,
+        };
         // A hosted instrument plays its notes itself: they wait for its block. What the Envelope
         // Controllers hear of it is kept as that queue keeps it: a note it has no room for is
         // dropped, and heard by none.
@@ -915,7 +944,7 @@ impl Renderer {
             let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
             // The voice is the new note's from here: the note it played ends where this one starts.
             if let Some(g) = self.gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
-                g.off = g.off.min((at as f64).max(g.on));
+                g.cut = g.cut.min((at as f64).max(g.on));
                 g.voiced = false;
             }
             v.cue = self.gate_seq;
@@ -1177,6 +1206,7 @@ impl Renderer {
             }
             // And the notes an Envelope Controller hears with them: what is left of each, from
             // where it starts or the block does, is as many ticks as before.
+            // (Where a waiting note cuts one keeps its frame, as the waiting note does: [`Gate::cut`].)
             for g in self.gates.iter_mut().filter(|g| g.off.is_finite()) {
                 let from = g.on.max(0.0);
                 g.off = from + (g.off - from).max(0.0) * by;
@@ -1254,9 +1284,11 @@ impl Renderer {
     /// Runs each Envelope Controller of `mixer` over the block of `frames` as the notes started so
     /// far lay it out: a note of its channel (or any, set to the pattern) starts it, and it holds
     /// while one is held. Its level drives its link from the next block on ([`realtime::Live::automate`]).
+    /// A project without one keeps no notes for them, and spends nothing here ([`Renderer::enveloping`]).
     fn envelopes(&mut self, channels: &[Channel], mixer: &[Insert], frames: usize) {
-        // The notes of a channel that is gone are heard no more.
-        self.gates.retain(|g| channels.iter().any(|ch| ch.id == g.id));
+        if !self.enveloping {
+            return;
+        }
         self.gates.sort_unstable_by(|a, b| a.on.total_cmp(&b.on));
         let (gates, fx, sr) = (&self.gates, &mut self.fx, self.sample_rate);
         for (insert, effects) in mixer.iter().map(|insert| &insert.effects).enumerate() {
@@ -1292,8 +1324,8 @@ impl Renderer {
         }
         let block = frames as f64;
         self.gates.retain_mut(|g| {
-            (g.on, g.off) = (g.on - block, g.off - block);
-            g.off > 0.0
+            (g.on, g.off, g.cut) = (g.on - block, g.off - block, g.cut - block);
+            g.end() > 0.0
         });
     }
 
@@ -1573,7 +1605,7 @@ pub const MAX_RENDER_FRAMES: usize = if cfg!(target_pointer_width = "64") { 1 <<
 /// or choke group, a closed hat): the Envelope Controllers let go of a note as it stops sounding.
 fn cut_gate(gates: &mut [Gate], v: &Voice) {
     if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
-        g.off = g.off.min(v.cut_at().max(g.on));
+        g.cut = g.cut.min(v.cut_at().max(g.on));
     }
 }
 
@@ -1589,7 +1621,7 @@ fn unvoice(gates: &mut [Gate], v: &Voice) {
 fn voice_gate(gates: &mut [Gate], v: &Voice) {
     if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
         g.voiced = true;
-        g.off = g.off.min(v.cut_at().max(g.on));
+        g.cut = g.cut.min(v.cut_at().max(g.on));
     }
 }
 
@@ -1599,8 +1631,8 @@ fn held_at(gates: &[Gate], ours: impl Fn(u32) -> bool, at: usize) -> (bool, usiz
     let now = at as f64;
     let (mut held, mut next) = (false, f64::INFINITY);
     for g in gates.iter().filter(|g| ours(g.id)) {
-        held |= g.on <= now && now < g.off;
-        next = [g.on, g.off].into_iter().filter(|edge| *edge > now).fold(next, f64::min);
+        held |= g.on <= now && now < g.end();
+        next = [g.on, g.end()].into_iter().filter(|edge| *edge > now).fold(next, f64::min);
     }
     // (Infinite, it is past every block.)
     (held, next.ceil() as usize)

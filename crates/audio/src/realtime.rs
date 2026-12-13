@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, Mutex, TryLockError};
 
-use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, Project, Target};
+use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target};
 
 use crate::fx::{FxChain, kinds};
 use crate::pdc::{Pdc, Plan};
@@ -227,6 +227,9 @@ pub struct Staged {
     rate: Option<(f32, Arc<Impulses>)>,
     /// The performance lanes, one per playlist track of the project.
     lanes: Option<Vec<Lane>>,
+    /// Whether the project has an Envelope Controller, and the ids of its channels in order: the
+    /// gates of the channels that are gone are let go of ([`Renderer::enveloping`]).
+    rack: Option<(bool, Vec<u32>)>,
 }
 
 impl Basis {
@@ -236,7 +239,11 @@ impl Basis {
     pub fn stage(&self, project: Arc<Project>) -> Staged {
         let (fx, pdc, scratch) = self.fit(&project, self.rate);
         let lanes = Some(vec![Lane::default(); project.tracks.len()]);
-        Staged { fx, pdc, scratch, rate: None, lanes, project: Some((project.clone(), Live::of(&project), project.bars())) }
+        let enveloping = project.mixer.iter().flat_map(|insert| &insert.effects).any(|slot| slot.plugin.kind == PluginKind::EnvelopeController);
+        let mut ids: Vec<u32> = if enveloping { project.channels.iter().map(|ch| ch.id).collect() } else { Vec::new() };
+        ids.sort_unstable();
+        let rack = Some((enveloping, ids));
+        Staged { fx, pdc, scratch, rate: None, lanes, rack, project: Some((project.clone(), Live::of(&project), project.bars())) }
     }
 
     /// Makes the renderer ready for an output at `rate`: every effect chain and the impulse
@@ -245,7 +252,7 @@ impl Basis {
         let rate = sane_rate(rate);
         let (fx, pdc, scratch) = self.fit(&self.project, rate);
         let impulses = if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, rate, &self.impulses)) };
-        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None }
+        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None, rack: None }
     }
 
     fn fit(&self, project: &Project, rate: f32) -> (Vec<FxChain>, Option<Pdc>, Option<Scratch>) {
@@ -321,6 +328,12 @@ impl Renderer {
             std::mem::swap(&mut self.project, project);
             std::mem::swap(&mut self.live, live);
             std::mem::swap(&mut self.bars, bars);
+        }
+        // The notes the Envelope Controllers hear are kept only while there is one, and those of
+        // a channel that is gone are heard no more.
+        if let Some((enveloping, ids)) = &staged.rack {
+            self.enveloping = *enveloping;
+            self.gates.retain(|g| *enveloping && ids.binary_search(&g.id).is_ok());
         }
         if let Some(lanes) = &mut staged.lanes {
             // What a lane plays or waits for carries over, while that clip is still on its track.
