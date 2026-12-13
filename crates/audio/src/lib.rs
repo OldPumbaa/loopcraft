@@ -253,6 +253,10 @@ struct Gate {
 /// Most touches kept for the next block; more are dropped.
 const MAX_TOUCHES: usize = 256;
 
+/// Most notes of built-in instruments kept for the Envelope Controllers ([`Renderer::keep_gate`]):
+/// one a voice, and as many again that no voice plays any more but end in the block to come.
+const MAX_BUILT_IN_GATES: usize = 2 * MAX_VOICES;
+
 /// A note of a hosted instrument: where it starts and how long it is held, in frames from the
 /// start of the next block (it started before that while `started`; a held note's gate is infinite),
 /// and the key a player holds for it, which lets it go ([`Renderer::note_off`]).
@@ -350,9 +354,9 @@ impl Renderer {
             hosted_out: [Vec::new(), Vec::new()],
             bends: Vec::new(),
             touches: Vec::with_capacity(MAX_TOUCHES),
-            // As many as there are voices and one for the note that takes the oldest's
-            // ([`Renderer::keep_gate`]), and as many as there are hosted instruments' queued notes.
-            gates: Vec::with_capacity(2 * MAX_VOICES + 1),
+            // As many as are kept of built-in instruments' notes ([`Renderer::keep_gate`]), and as
+            // many as there are hosted instruments' queued notes.
+            gates: Vec::with_capacity(MAX_BUILT_IN_GATES + MAX_VOICES),
             gate_seq: 0,
         };
         // As for any project it is given later: its effect chains and scratch are made here.
@@ -853,18 +857,27 @@ impl Renderer {
     /// hosted ones') as there is room for voices or queued notes of that kind, and the notes of one
     /// kind never push out the other's. Hosted notes are kept as their queue keeps them: when it
     /// is full, the one started longest ago makes way. A built-in note's gate goes with its voice
-    /// ([`Renderer::spawn`] steals the oldest, and its gate with it): when they are full, what
-    /// makes way is the oldest of those no voice plays any more (one let go of by a glide, or that
-    /// rang out or never found a voice). So what is heard is what the controllers hear.
+    /// ([`Renderer::spawn`] steals the oldest, and its gate with it), and is kept after its voice
+    /// lets go of it (a glide moved on, it rang out, it never found one) until the controllers have
+    /// heard the block it ends in: there is room for one a voice and as many again
+    /// ([`MAX_BUILT_IN_GATES`]). Only past that does one of those make way: one the controllers
+    /// heard start in a block before, the one that ends first; else the one that ends first.
     fn keep_gate(&mut self, new: Gate) {
-        let mine = |g: &&mut Gate| g.hosted == new.hosted && (g.hosted || !g.voiced);
-        if self.gates.iter().filter(|g| g.hosted == new.hosted).count() < MAX_VOICES {
-            self.gates.push(new);
-        } else if let Some(oldest) = self.gates.iter_mut().filter(mine).min_by_key(|g| g.seq) {
-            *oldest = new;
-        } else if !new.hosted {
-            // Every one has its voice: the oldest voice makes way for the new note's.
-            self.gates.push(new);
+        let kept = self.gates.iter().filter(|g| g.hosted == new.hosted).count();
+        if new.hosted {
+            if kept < MAX_VOICES {
+                self.gates.push(new);
+            } else if let Some(oldest) = self.gates.iter_mut().filter(|g| g.hosted).min_by_key(|g| g.seq) {
+                *oldest = new;
+            }
+            return;
+        }
+        let unvoiced = |g: &&mut Gate| !g.hosted && !g.voiced;
+        // (A note started in this block, `on` from 0, has its start still to be heard.)
+        let least = |a: &&mut Gate, b: &&mut Gate| (a.on >= 0.0).cmp(&(b.on >= 0.0)).then(a.off.total_cmp(&b.off));
+        match self.gates.iter_mut().filter(unvoiced).min_by(least) {
+            Some(gone) if kept >= MAX_BUILT_IN_GATES => *gone = new,
+            _ => self.gates.push(new),
         }
     }
 

@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use egui::{Align2, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use loopcraft_dsp::{AudioBuffer, gain_to_db};
 use loopcraft_project::{
     ChannelSettings, Hosted, ParamDesc, Plugin, PluginKind, Project, analyser, envelope_controller, loudness, parametric_eq as peq, sampler, soundfont, tuner,
@@ -490,14 +490,51 @@ fn channel_picker(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: 
         // made, however long it is. None is the first row, then each channel by its number.
         let rows = 1 + project.channels.len().min(d.max as usize);
         ui.set_min_width(CELL.x * 2.0);
+        // The keyboard goes along the whole list, not only the rows in sight: the row it is on
+        // (known by the rows laid out last frame) and the row it is going to are kept here.
+        let kept = egui::Id::new((id, "list", "keyboard"));
+        let (laid, mut going): (Vec<(egui::Id, usize)>, Option<usize>) = ui.data(|d| d.get_temp(kept)).unwrap_or_default();
+        let focused = ui.memory(|m| m.focused());
+        let on = focused.and_then(|at| laid.iter().find(|(row, _)| *row == at)).map(|(_, number)| *number);
+        let spacing = ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, widgets::MENU_ROW_H, rows, |ui, range| {
+            let last = rows.saturating_sub(1);
+            if let Some(on) = on {
+                let page = range.len().saturating_sub(1).max(1);
+                let keys = [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::PageUp];
+                if let Some(key) = ui.input_mut(|i| keys.into_iter().find(|key| i.consume_key(Modifiers::NONE, *key))) {
+                    going = Some(match key {
+                        Key::ArrowDown => (on + 1).min(last),
+                        Key::ArrowUp => on.saturating_sub(1),
+                        Key::Home => 0,
+                        Key::End => last,
+                        Key::PageDown => (on + page).min(last),
+                        _ => on.saturating_sub(page),
+                    });
+                    ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                }
+            }
+            // The row it goes to is brought into sight, laid out yet or not, and takes it once it is.
+            if let Some(to) = going {
+                let top = ui.max_rect().top() + (to as f32 - range.start as f32) * (widgets::MENU_ROW_H + spacing);
+                ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, widgets::MENU_ROW_H)), None);
+                ui.ctx().request_repaint();
+            }
+            let mut laid = Vec::with_capacity(range.len());
             for number in range {
                 let ch = number.checked_sub(1).and_then(|row| project.channels.get(row));
                 let (item, label) = ch.map_or_else(|| ("none".to_string(), "None".to_string()), |ch| (format!("ch{number}"), format!("{number} {}", ch.name)));
-                if widgets::menu_item(app, ui, &menu, &item, &label, true) {
+                let row = ui.push_id(number, |ui| widgets::list_item(app, ui, &menu, &item, &label)).inner;
+                if row.clicked() {
                     picked = Some(number as f32);
                 }
+                if going == Some(number) && ui.clip_rect().contains_rect(row.rect) {
+                    row.request_focus();
+                    going = None;
+                }
+                laid.push((row.id, number));
             }
+            ui.data_mut(|d| d.insert_temp(kept, (laid, going)));
         });
     });
     p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, d.name, font(10.0), t::TEXT());
@@ -1006,6 +1043,58 @@ mod tests {
             "{}",
             rig.app().status
         );
+    }
+
+    #[test]
+    fn an_envelope_controllers_channel_is_picked_from_the_whole_rack_with_the_keyboard() {
+        use crate::rig::Rig;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "envelope-controller"})).unwrap();
+        let project = Arc::make_mut(&mut session.project);
+        while project.channels.len() < 1005 {
+            let at = project.channels.len();
+            project.add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() }).unwrap();
+        }
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
+        rig.frames(3);
+        let set = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].plugin.get(envelope_controller::CHANNEL);
+        // (A key, and the frames the list takes to scroll to where it sends the keyboard.)
+        let press = |rig: &mut Rig, key: Key| {
+            rig.h.key_press_modifiers(Modifiers::NONE, key);
+            rig.frames(40);
+        };
+        let focused = |rig: &Rig| {
+            rig.h
+                .query_by(|node| node.is_focused() && node.role() != egui::accesskit::Role::Window)
+                .and_then(|node| node.accesskit_node().label())
+                .unwrap_or_default()
+        };
+        // The selector opens its list with the keyboard on None.
+        rig.h.get_by_label("Channel").focus();
+        rig.frames(3);
+        press(&mut rig, Key::Enter);
+        assert_eq!(focused(&rig), "None");
+        // Down goes along the rack, End to its last channel far out of sight, Up back from there,
+        // Page Up a list's height up, and Home to None again.
+        press(&mut rig, Key::ArrowDown);
+        assert_eq!(focused(&rig), "1 Kick");
+        press(&mut rig, Key::End);
+        assert_eq!(focused(&rig), "1005 Extra 1004");
+        press(&mut rig, Key::ArrowUp);
+        assert_eq!(focused(&rig), "1004 Extra 1003");
+        press(&mut rig, Key::PageUp);
+        let paged = focused(&rig);
+        let number: usize = paged.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        assert!((980..1004).contains(&number), "{paged}");
+        press(&mut rig, Key::Home);
+        assert_eq!(focused(&rig), "None");
+        // Enter picks the row the keyboard is on.
+        press(&mut rig, Key::End);
+        press(&mut rig, Key::ArrowUp);
+        press(&mut rig, Key::Enter);
+        assert_eq!(set(&rig), 1004.0);
     }
 
     #[test]

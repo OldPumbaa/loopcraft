@@ -852,6 +852,43 @@ fn a_new_note_on_a_full_pool_takes_the_gate_of_the_voice_it_takes() {
 }
 
 #[test]
+fn glides_on_a_full_pool_keep_the_start_of_the_note_they_glide_from() {
+    // Held keys on two channels fill all the voices but one. A mono channel with a glide plays a
+    // note at the start of the song and glides on twice, 52 ms and 104 ms in, all in one block: its
+    // controller's slow attack starts with the first note, not the first glide, whatever the
+    // glides let go of.
+    let song = |full: bool| {
+        let mut p = Project { tempo: 120.0, ..keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0), (ev::ATTACK, 200.0)]) };
+        for ch in &mut p.channels[..3] {
+            ch.plugin = Plugin::new(PluginKind::TripleOsc);
+            ch.volume = 0.0;
+        }
+        p.channels[0].settings.set("mono", 1.0);
+        p.channels[0].settings.set("porta", 20.0);
+        let id = p.channels[0].id;
+        let note = |start: u32, key: u8| Note { start, len: 2 * PPQ, key, ..Note::default() };
+        p.patterns[0].notes.insert(id, vec![note(0, 60), note(10, 62), note(20, 64)]);
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+        if full {
+            for n in 0..MAX_VOICES - 1 {
+                r.note_on(1 + n / 128, (n % 128) as u8, 1.0);
+            }
+        }
+        r.play();
+        // 186 ms in one block.
+        let mut out = vec![0.0f32; 2 * 8192];
+        r.render(&mut out);
+        if full {
+            assert_eq!(r.voice_count(), MAX_VOICES);
+        }
+        envelope_level(&r)
+    };
+    let (free, full) = (song(false), song(true));
+    assert!(free > 0.85, "most of the way up a 200 ms attack: {free}");
+    assert!((full - free).abs() < 1e-4, "the same with every voice taken: {full} against {free}");
+}
+
+#[test]
 fn a_hosted_instruments_arpeggio_stops_with_its_key() {
     // A hosted instrument holds a key on an arpeggio of a step a second: as the key comes up,
     // the steps still to start are never sent to it, the one it plays ends, and the controller
