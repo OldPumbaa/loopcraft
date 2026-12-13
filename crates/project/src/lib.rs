@@ -832,7 +832,15 @@ impl Project {
         self.beat_ticks() * self.beats_per_bar.clamp(1, 32)
     }
 
-    /// Appends a channel under a fresh id and returns its index.
+    /// Whether the rack has room for `count` channels more: it holds [`MAX_CHANNELS`] at most, as
+    /// many as an Envelope Controller's channel can name. What adds channels to a project the
+    /// user has asks this first, for all it adds, and adds none when they do not fit.
+    pub fn has_room_for_channels(&self, count: usize) -> bool {
+        self.channels.len().saturating_add(count) <= MAX_CHANNELS
+    }
+
+    /// Appends a channel under a fresh id and returns its index. Past the rack's room
+    /// ([`Project::has_room_for_channels`]), which its caller asks first, it is dropped on load.
     pub fn add_channel(&mut self, mut channel: Channel) -> usize {
         channel.id = self.channels.iter().map(|c| c.id).max().map_or(1, |m| m.saturating_add(1));
         self.channels.push(channel);

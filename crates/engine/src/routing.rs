@@ -1141,6 +1141,14 @@ mod tests {
         for row in [far as f32, ev::MAX_CHANNEL - 1.0, ev::MAX_CHANNEL] {
             assert_eq!(scale.units(scale.level(row)), row, "row {row}");
         }
+        // And no row is made that it cannot reach: whatever adds channels asks for room for all
+        // of them first, and adds none when they do not fit.
+        let room = MAX_CHANNELS - far;
+        assert!(s.project.has_room_for_channels(room) && !s.project.has_room_for_channels(room + 1) && !s.project.has_room_for_channels(usize::MAX));
+        assert!(crate::commands::room_in_rack(&s, room).is_ok());
+        let undo = s.undo.len();
+        assert!(matches!(crate::commands::room_in_rack(&s, room + 1), Err(Error::BadParam(_))));
+        assert_eq!((s.project.channels.len(), s.undo.len()), (far, undo), "nothing is edited");
     }
 
     #[test]

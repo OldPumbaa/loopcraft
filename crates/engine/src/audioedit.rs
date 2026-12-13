@@ -930,6 +930,7 @@ fn markers_to_pads(s: &mut Session, _: &Value) -> Result<Value> {
             pads += 1;
         }
     }
+    crate::commands::room_in_rack(s, 1)?;
     let channel = s.edit().add_channel(Channel { name, plugin, ..Channel::default() });
     s.channel = channel;
     Ok(json!({"channel": channel, "pads": pads}))

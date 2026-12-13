@@ -810,6 +810,10 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     if o.mode == Mode::IntoPattern {
         return into_pattern(s, parts, o, r);
     }
+    // A channel a part: all of them fit the rack, or none is added.
+    if o.mode != Mode::NewProject {
+        crate::commands::room_in_rack(s, parts.len())?;
+    }
     let font = font(s, &o.soundfont)?;
     let file = Source { smf: &smf, name: &name, font: font.as_deref() };
     let made = if o.mode == Mode::NewProject {

@@ -746,6 +746,90 @@ fn a_hosted_instruments_arpeggio_never_pushes_out_what_a_built_in_one_plays() {
 }
 
 #[test]
+fn an_envelope_controller_lets_go_of_a_note_a_mono_channel_cuts_off() {
+    // On a mono channel a long note (a second) is cut off by a short one a quarter of a second
+    // in, which ends half a second in: with or without a glide, nothing sounds after that, and
+    // the controller lets go there too.
+    for porta in [0.0, 50.0] {
+        let mut p = Project { tempo: 120.0, ..keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0)]) };
+        p.channels[0].volume = 0.0;
+        p.channels[0].settings.set("mono", 1.0);
+        p.channels[0].settings.set("porta", porta);
+        let id = p.channels[0].id;
+        let long = Note { len: 8 * STEP, ..Note::default() };
+        p.patterns[0].notes.insert(id, vec![long.clone(), Note { start: 2 * STEP, len: 2 * STEP, key: 64, ..long }]);
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+        r.play();
+        let level: Vec<f32> = (0..80)
+            .map(|_| {
+                blocks(&mut r, 1);
+                envelope_level(&r)
+            })
+            .collect();
+        let at = |secs: f64| level[(secs * f64::from(RATE) / BLOCK as f64) as usize];
+        assert!(at(0.4) > 0.9, "porta {porta}: held by the second note, {}", at(0.4));
+        assert!(at(0.6) < 0.05, "porta {porta}: let go with the second note, {}", at(0.6));
+    }
+}
+
+#[test]
+fn a_hosted_instruments_arpeggio_stops_with_its_key() {
+    // A hosted instrument holds a key on an arpeggio of a step a second: as the key comes up,
+    // the steps still to start are never sent to it, the one it plays ends, and the controller
+    // lets go.
+    let mut p = keyed(&[]);
+    p.channels[0].plugin = Plugin::new(PluginKind::HostedInstrument);
+    p.channels[0].settings.set("arp", 1.0);
+    p.channels[0].settings.set("arp_rate", 10.0);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), RATE as f32);
+    r.note_on(0, 60, 1.0);
+    assert!(r.pending.len() > 1, "its steps queue");
+    blocks(&mut r, 8);
+    assert!(envelope_level(&r) > 0.9, "held: {}", envelope_level(&r));
+    r.note_off(0, 60);
+    assert!(r.pending.iter().all(|p| p.on < 0.0 && p.on + p.gate <= 0.0), "nothing waits to start, nothing is held");
+    assert!(r.gates.iter().all(|g| g.on < 0.0 && g.off <= 0.0));
+    blocks(&mut r, 2);
+    assert!(r.pending.is_empty(), "every note of it ended");
+    assert!(envelope_level(&r) < 0.05, "let go within two blocks: {}", envelope_level(&r));
+}
+
+#[test]
+fn an_audio_clip_that_takes_a_voice_takes_its_note_from_the_envelope_controller() {
+    // Two keys held on a fast arpeggio fill the voices; an audio clip at the start of the song
+    // takes the oldest. What the controller hears is what the voices still play.
+    let mut p = Project { tempo: 120.0, ..keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0)]) };
+    p.channels[0].settings.set("arp", 1.0);
+    p.channels[0].settings.set("arp_rate", 0.0);
+    let mut plugin = Plugin::new(PluginKind::Sampler);
+    plugin.sample = "tone".into();
+    let ch = p.add_channel(Channel { plugin, ..Channel::default() });
+    let audio = Clip {
+        track: 0,
+        start: 0,
+        len: PPQ,
+        offset: 0,
+        source: ClipSource::Audio { channel: p.channels[ch].id },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    };
+    p.clips.push(audio);
+    let mut bank = SampleBank::new();
+    bank.insert("tone".into(), Arc::new(AudioBuffer { sample_rate: RATE, channels: vec![sine(440.0, 0.5, RATE as usize)] }));
+    let mut r = Renderer::new(Arc::new(p), Arc::new(bank), RATE as f32);
+    r.mode = PlayMode::Song;
+    r.note_on(0, 60, 1.0);
+    r.note_on(0, 64, 1.0);
+    assert_eq!((r.voice_count(), r.gates.len()), (MAX_VOICES, MAX_VOICES));
+    r.play();
+    blocks(&mut r, 1);
+    assert!(r.voices.iter().any(|v| v.cue == 0), "the clip plays");
+    assert!(r.gates.iter().all(|g| r.voices.iter().any(|v| v.cue == g.seq)), "every note heard has its voice");
+    assert_eq!(r.gates.len(), MAX_VOICES - 1);
+}
+
+#[test]
 fn an_envelope_controller_lets_go_of_the_notes_a_new_sample_rate_ends() {
     let mut r = Renderer::new(Arc::new(keyed(&[])), Arc::new(SampleBank::new()), RATE as f32);
     r.note_on(0, 60, 1.0);

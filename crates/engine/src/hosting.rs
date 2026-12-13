@@ -209,6 +209,9 @@ fn found(p: &Value) -> Result<Found> {
 /// effect on the mixer track `insert`.
 fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let found = found(p)?;
+    if found.instrument {
+        crate::commands::room_in_rack(s, 1)?;
+    }
     let uid = s.project.fresh_uid();
     let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
     let plugin = Plugin::of_hosted(hosted, found.instrument);
